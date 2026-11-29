@@ -40,7 +40,7 @@ except ImportError:
     except ImportError:
         _icons = None  # icons fall back to plain tiles
 
-UI_VERSION = "1.1.0"
+UI_VERSION = "1.2.0"
 THEME_NAME = "azbmost"
 
 # ---------------------------------------------------------------- colours
@@ -147,6 +147,7 @@ TOOL_INFO: Dict[str, Tuple[str, str]] = {
     "do_symmetry": ("re_helix", "Average a pseudosymmetric assembly into an exactly symmetric model."),
     "add_link": ("re_helix", "Cyclize termini or stage LINK records and rebuild chain topology."),
     "insert_virtual_resi": ("re_helix", "Open residue-numbering gaps after chosen residues."),
+    "ss_linker": ("re_helix", "Build single-stranded linkers into numbering gaps, closed with ideal geometry."),
     "permute_chain": ("re_helix", "Cyclically rotate whole residue blocks within chains."),
     "generate_lattice": ("re_helix", "Write a P1 CRYST1 record from three lattice vectors."),
     "phenix_restraints": ("re_helix", "Turn LINK records into Phenix geometry restraints."),

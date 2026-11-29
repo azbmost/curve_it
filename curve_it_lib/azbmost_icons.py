@@ -42,7 +42,7 @@ import re
 import sys
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-ICONS_VERSION = "2.1.0"
+ICONS_VERSION = "2.2.0"
 
 LAB: Dict[str, Dict[str, str]] = {
     "red": {"T100": "#e64c4c", "T80": "#eb7070", "T60": "#f09494", "T40": "#f5b7b7", "T20": "#fadbdb"},
@@ -1382,6 +1382,22 @@ def g_virtual_residue(p, k: Inks) -> None:
     p.line([(437, 323), (587, 323)], k.a, 40)
 
 
+def g_ss_linker(p, k: Inks) -> None:
+    """The gap Insert Virtual Resi leaves in a strand, bridged by a built single-stranded loop: the strand ends and
+    their nucleotides below, the linker's nucleotides on an omega-shaped loop above."""
+    y, r = 680, 176
+    cy = y - r * math.sin(math.radians(60))
+    left, right = 512 - r * 0.5, 512 + r * 0.5
+    p.line([(204, y), (left, y)], k.b, W3)
+    p.line([(right, y), (820, y)], k.b, W3)
+    for x in (248, 336, 688, 776):
+        p.circle(x, y, 40, fill=k.b)
+    p.line(arc_points(512, cy, r, r, 240, -60, 90), k.a, W2)
+    for a in (165, 90, 15):
+        t = math.radians(a)
+        p.circle(512 + r * math.cos(t), cy - r * math.sin(t), 50, fill=k.a)
+
+
 def g_permute_chain(p, k: Inks) -> None:
     for i, x in enumerate((300, 512, 724)):
         p.poly(rrect_points(x - 76, 566, x + 76, 718, 30, 6), k.a if i != 1 else k.b)
@@ -1662,6 +1678,7 @@ TOOLS: Dict[str, Tuple[Callable, str]] = {
     "do_symmetry": (g_symmetry, "purple"),
     "add_link": (g_link_record, "orange"),
     "insert_virtual_resi": (g_virtual_residue, "cyan"),
+    "ss_linker": (g_ss_linker, "blue"),
     "permute_chain": (g_permute_chain, "magenta"),
     "generate_lattice": (g_lattice, "green"),
     "phenix_restraints": (g_restraints, "yellow"),
