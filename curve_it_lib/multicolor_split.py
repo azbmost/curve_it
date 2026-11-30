@@ -268,7 +268,7 @@ import tempfile
 import time
 from pathlib import Path
 
-__version__ = "1.11.0"
+__version__ = "1.11.1"
 TOOL_NAME = "Multicolor Split"
 
 try:
@@ -2795,6 +2795,22 @@ def group_splits(P, xyz, group, sliver):
     return sum(1 for h in held if not h), sum(1 for n in count.values() if n > 1)
 
 
+def contains_once(mesh, points):
+    """mesh.contains(points), through a ray object of its own that goes, with
+    the ray scene it builds, as soon as the test is done.
+
+    trimesh keeps the scene that mesh.contains() builds in mesh.ray for as long
+    as the mesh lives, and the mesh and mesh.ray hold each other, so both stay
+    until Python's cycle collector runs.  With Embree every scene opens its own
+    Embree device and holds one of the process's thread-local storage keys:
+    macOS gives a process 512, about 470 of them free once trimesh is loaded,
+    and when they run out the process crashes (segmentation fault).  Up to
+    v1.11.0 make_sticks kept one scene per blob solid, and those of the parts
+    already done were still alive, so the 252-bp figure-eight knot at molmap
+    3.7 A (242 + 243 phosphate blobs) crashed there."""
+    return type(mesh.ray)(mesh).contains_points(points)
+
+
 def make_sticks(parts, ref, bonds, n_blobs, diameter, ball, wall, sliver, log=None, necks=False):
     """Sticks of the last part pushed into the blob parts along the bonds
     between them.
@@ -2952,17 +2968,17 @@ def make_sticks(parts, ref, bonds, n_blobs, diameter, ball, wall, sliver, log=No
             for i in cand[~behind]:
                 reason[i] = "the bond does not leave the blob into the last part"
             cand = cand[behind]
-        smeshes = [trimesh.Trimesh(*arrays(x), process=False) for x in solids]
+        # each atom's solid: the first, in order, whose box and mesh hold it.
+        # A solid's mesh is tested once, for all the atoms in its box still
+        # without a solid, and its ray scene goes at once (contains_once)
         home = np.full(nb, -1)
-        for i in cand:
-            for j, (x, sm) in enumerate(zip(solids, smeshes)):
-                bb = x.bounding_box()
-                if all(bb[d] - 1e-6 <= B[i, d] <= bb[d + 3] + 1e-6 for d in range(3)) and \
-                        sm.contains(B[i:i + 1])[0]:
-                    home[i] = j
-                    break
-            if home[i] < 0:
-                reason[i] = "its atom is not inside its blob"
+        for j, x in enumerate(solids):
+            bb = np.asarray(x.bounding_box(), dtype=np.float64)
+            todo = cand[(home[cand] < 0) & np.all((B[cand] >= bb[:3] - 1e-6) & (B[cand] <= bb[3:] + 1e-6), axis=1)]
+            if len(todo):
+                home[todo[contains_once(trimesh.Trimesh(*arrays(x), process=False), B[todo])]] = j
+        for i in cand[home[cand] < 0]:
+            reason[i] = "its atom is not inside its blob"
         cand = [i for i in cand if home[i] >= 0]
         shapes = {}
         for i in cand:
