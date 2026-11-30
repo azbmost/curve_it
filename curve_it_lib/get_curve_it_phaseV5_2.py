@@ -11,23 +11,25 @@
 # the script opens a compact Tkinter GUI for entering these parameters.
 #
 # Example CLI, local curvature-normal target:
-#   python get_curve_it_phaseV5_1.py BC220_oriented_placed.pdb curve.xyz \
+#   python get_curve_it_phaseV5_2.py BC220_oriented_placed.pdb curve.xyz \
 #       --chain A --resseq 1 --atom-name P --scale-mode none --path-type open \
 #       --target-mode curvature_angle --curvature-angle-deg 0
 #
 # Example CLI, target toward a point:
-#   python get_curve_it_phaseV5_1.py BC220_oriented_placed.pdb curve.xyz \
+#   python get_curve_it_phaseV5_2.py BC220_oriented_placed.pdb curve.xyz \
 #       --chain A --resseq 1 --atom-name P --target-mode toward_point \
 #       --target-point 0,0,0
 #
 # Example GUI:
-#   python get_curve_it_phaseV5_1.py
-#   python get_curve_it_phaseV5_1.py --gui
+#   python get_curve_it_phaseV5_2.py
+#   python get_curve_it_phaseV5_2.py --gui
 #
 # Notes:
-#   V5_1 is self-contained for PDB/XYZ parsing and Curve-It-compatible geometry.
+#   V5_2 is self-contained for PDB/XYZ parsing and Curve-It-compatible geometry.
 #   It does not require importing curve_it.py, but the final value is intended
 #   for Curve It's --helix_phase option.
+#   V5_2 adds --helix-direction (forward, reverse, legacy), matching Curve It
+#   V3_20: the phase is only right for the direction Curve It will use.
 #   A phase rotation can only control the atom direction after projecting the
 #   target vector onto the plane perpendicular to the local curve tangent.
 #   In curvature_angle mode, the angle is measured in the cross-section
@@ -374,8 +376,12 @@ def read_xyz_curve_from_text(xyz_text: str) -> np.ndarray:
     return combine_curve_components(components)
 
 
-def compute_helix_local_coords(coords: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Compute Curve-It-style principal-axis local coordinates for input atoms."""
+HELIX_DIRECTIONS = ("forward", "reverse", "legacy")
+DEFAULT_HELIX_DIRECTION = "forward"
+
+
+def principal_axis(coords: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Centroid and unit principal axis, the axis signed as numpy's eigh returns it (as Curve It)."""
     if coords.ndim != 2 or coords.shape[1] != 3:
         raise ValueError("coords must be an (N,3) array")
     center = coords.mean(axis=0)
@@ -383,7 +389,79 @@ def compute_helix_local_coords(coords: np.ndarray) -> Tuple[np.ndarray, np.ndarr
     cov = rel.T @ rel / coords.shape[0]
     vals, vecs = np.linalg.eigh(cov)
     axis = vecs[:, np.argmax(vals)]
-    axis = axis / np.linalg.norm(axis)
+    return center, axis / np.linalg.norm(axis)
+
+
+def chain_sort_key(chain_id: str) -> Tuple[int, str]:
+    """PDB chain order, as Curve It: A-Z, then a-z, then 0-9, then any other ID; a blank chain ID last."""
+    cid = (chain_id or "").strip()
+    if not cid:
+        return (4, "")
+    first = cid[0]
+    if "A" <= first <= "Z":
+        return (0, cid)
+    if "a" <= first <= "z":
+        return (1, cid)
+    if "0" <= first <= "9":
+        return (2, cid)
+    return (3, cid)
+
+
+def helix_direction_hint(atoms: List[AtomRecord], coords: np.ndarray,
+                         direction: str = DEFAULT_HELIX_DIRECTION,
+                         tol: float = 1.0) -> Tuple[Optional[np.ndarray], str]:
+    """Which way Curve It V3_20 runs the helix along the curve (a copy of curve_it.helix_direction_hint).
+
+    forward: the lowest chain from its lowest to its highest residue number; reverse: the other way;
+    legacy: None, the principal axis as numpy returns it (Curve It V3_19 and earlier).
+    """
+    if direction not in HELIX_DIRECTIONS:
+        raise ValueError("helix direction must be one of {}, not {!r}".format(", ".join(HELIX_DIRECTIONS), direction))
+    if direction == "legacy":
+        return None, "legacy: the principal axis as numpy returns it (Curve It V3_19 and earlier); its sign is arbitrary"
+
+    residues: Dict[str, Dict[Tuple[int, str], List[int]]] = {}
+    for i, atom in enumerate(atoms):
+        residues.setdefault(atom.chain_id, {}).setdefault((atom.res_seq, atom.i_code), []).append(i)
+    chains = sorted(residues, key=chain_sort_key)
+    longer = [c for c in chains if len(residues[c]) > 1]
+    chain = (longer or chains)[0]
+    keys = sorted(residues[chain], key=lambda k: (k[0], k[1]))
+    first, last = keys[0], keys[-1]
+    c_first = coords[residues[chain][first]].mean(axis=0)
+    c_last = coords[residues[chain][last]].mean(axis=0)
+    center, axis = principal_axis(coords)
+    label = "blank chain" if not chain.strip() else "chain {}".format(chain)
+
+    def name(key: Tuple[int, str]) -> str:
+        return "{}{}".format(key[0], key[1].strip())
+
+    toward = c_last - c_first
+    if abs(float(toward @ axis)) >= tol:
+        how = "{} from residue {} to {}".format(label, name(first), name(last))
+    else:
+        toward = center - c_first
+        if abs(float(toward @ axis)) < tol:
+            return None, ("{} sets no direction (residues {} and {} lie level with the helix centre), so the "
+                          "principal axis keeps numpy's sign".format(label, name(first), name(last)))
+        how = "{} from residue {} towards the helix centre (residue {} lies at the same end)".format(
+            label, name(first), name(last))
+    if direction == "reverse":
+        return -toward, "reverse: against {}".format(how)
+    return toward, "forward: {}".format(how)
+
+
+def compute_helix_local_coords(coords: np.ndarray,
+                               toward: Optional[np.ndarray] = None
+                               ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute Curve-It-style principal-axis local coordinates for input atoms.
+
+    toward (helix_direction_hint): the axis is turned to point along it; None keeps numpy's sign.
+    """
+    center, axis = principal_axis(coords)
+    rel = coords - center
+    if toward is not None and float(np.dot(axis, toward)) < 0.0:
+        axis = -axis
     tmp = np.array([1.0, 0.0, 0.0])
     if abs(np.dot(tmp, axis)) > 0.9:
         tmp = np.array([0.0, 1.0, 0.0])
@@ -1411,6 +1489,7 @@ def build_phase_report(
     local_axis_point: np.ndarray,
     target_info: Dict[str, Any],
     curve_command: str,
+    direction_note: str = "",
 ) -> str:
     """Format a text report."""
     lines = []
@@ -1434,6 +1513,8 @@ def build_phase_report(
     lines.append("Verification final angular error (deg): {:.6e}".format(final_error_deg))
     lines.append("")
     lines.append("PDB principal-axis length (A): {:.6f}".format(helix_len))
+    if direction_note:
+        lines.append("Helix direction along the curve: {}".format(direction_note))
     lines.append("Prepared curve length used by mapping (A): {:.6f}".format(curve_len))
     lines.append("Selected group arc-length on curve (A): {:.6f}".format(group_s_query))
     lines.append("Mapped local-axis point for selected atom (A): {}".format(format_vec3(local_axis_point)))
@@ -1457,7 +1538,7 @@ def build_phase_report(
     lines.append("Equivalent Curve It command:")
     lines.append(curve_command)
     lines.append("")
-    lines.append("Implementation note: V5_1 computes a target direction for any sufficiently smooth sampled space curve.")
+    lines.append("Implementation note: V5_2 computes a target direction for any sufficiently smooth sampled space curve.")
     lines.append("In curvature_angle mode the target is cos(angle)*curvature_normal + sin(angle)*curvature_binormal.")
     lines.append("In axis/point/vector modes the target is projected into the plane perpendicular to the local tangent,")
     lines.append("matching Curve It's cross-section phase convention.")
@@ -1475,7 +1556,9 @@ def compute_phase(args: argparse.Namespace) -> str:
     selection = select_phase_point(atoms, args)
 
     coords = np.vstack([a.coord for a in atoms])
-    center, axis, basis, s_vals, _local = compute_helix_local_coords(coords)
+    helix_direction = getattr(args, "helix_direction", None) or DEFAULT_HELIX_DIRECTION
+    toward, direction_note = helix_direction_hint(atoms, coords, helix_direction)
+    center, axis, basis, s_vals, _local = compute_helix_local_coords(coords, toward)
     s_min = float(s_vals.min())
     s_max = float(s_vals.max())
     helix_len = s_max - s_min
@@ -1622,6 +1705,8 @@ def compute_phase(args: argparse.Namespace) -> str:
         command_parts.extend(["--path-start", "{:.6f}".format(float(args.path_start))])
     if args.curve_components:
         command_parts.extend(["--curve-components", shell_quote(args.curve_components)])
+    if helix_direction != DEFAULT_HELIX_DIRECTION:
+        command_parts.extend(["--helix-direction", helix_direction])
     if (args.interp_mode or "none").strip().lower() not in ("", "none"):
         command_parts.extend(["--interp-mode", shell_quote(args.interp_mode)])
         if args.interp_mode == "n":
@@ -1646,6 +1731,7 @@ def compute_phase(args: argparse.Namespace) -> str:
         local_axis_point=local_axis_point,
         target_info=target_info,
         curve_command=curve_command,
+        direction_note=direction_note,
     )
 
 
@@ -1666,7 +1752,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Open the Tkinter GUI. GUI mode is also used automatically when no arguments are given.",
     )
 
-    # Kept for compatibility with V2/V3 GUIs/scripts. V5_1 does not need to import curve_it.py.
+    # Kept for compatibility with V2/V3 GUIs/scripts. V5_2 does not need to import curve_it.py.
     parser.add_argument(
         "--curve-it-dir",
         default=None,
@@ -1720,6 +1806,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     mapg.add_argument("--interp-mode", choices=["none", "n", "p"], default="none", help="Optional Curve It interpolation mode.")
     mapg.add_argument("--interp-n", type=int, default=200, help="Number of points for --interp-mode n.")
     mapg.add_argument("--interp-p", type=int, default=0, help="Inserted points between neighbors for --interp-mode p.")
+    mapg.add_argument("--helix-direction", choices=list(HELIX_DIRECTIONS), default=DEFAULT_HELIX_DIRECTION,
+                      help="Curve It --helix-direction: forward (default; the lowest chain from low to high residue "
+                           "numbers along the curve), reverse, or legacy (Curve It V3_19 and earlier).")
 
     targetg = parser.add_argument_group("target direction options")
     targetg.add_argument(
@@ -1878,7 +1967,7 @@ def run_gui(
 
     owns_mainloop = parent is None
     root = tk.Tk() if owns_mainloop else tk.Toplevel(parent)
-    root.title("Curve It phase helper V5_1")
+    root.title("Curve It phase helper V5_2")
     set_optional_window_icon(
         root,
         tk,
@@ -1889,7 +1978,7 @@ def run_gui(
     if parent is not None:
         root.transient(parent)
     # Inside Curve It the theme is already on; tool_window() only adds the header then.
-    ui.tool_window(root, "Get Phase", tool="get_phase", version="V5_1")
+    ui.tool_window(root, "Get Phase", tool="get_phase", version="V5_2")
 
     vars_dict: Dict[str, Any] = {}
     widgets_dict: Dict[str, Any] = {}
@@ -1953,6 +2042,12 @@ def run_gui(
         "path_start": (
             "Path start",
             "Closed curves only. Fraction from 0 to 1 describing where the PDB starts on the loop. Example: 0.25 starts one quarter around the loop."
+        ),
+        "helix_direction": (
+            "Helix direction",
+            "Which way Curve It runs the structure along the curve; use the same setting as in Curve It. forward (default): "
+            "the lowest chain (A before B) from its lowest to its highest residue number. reverse: the other way. legacy: the "
+            "arbitrary principal-axis sign of Curve It V3_19 and earlier."
         ),
         "curve_components": (
             "Components",
@@ -2234,6 +2329,15 @@ def run_gui(
             ("Interp p (points/seg)", "interp_p", _namespace_value(initial, "interp_p", 0), "entry", None, 10, "interp_p"),
         ],
     )
+    row = add_compact_row(
+        mapping_card,
+        row,
+        [
+            ("Helix direction", "helix_direction",
+             _namespace_value(initial, "helix_direction", DEFAULT_HELIX_DIRECTION), "option",
+             list(HELIX_DIRECTIONS), 10, "helix_direction"),
+        ],
+    )
 
     target_card = add_section(frame, 2, "Target direction")
     for col in (1, 4, 7):
@@ -2420,6 +2524,7 @@ def run_gui(
             interp_mode=vars_dict["interp_mode"].get().strip() or "none",
             interp_n=int(vars_dict["interp_n"].get().strip() or "200"),
             interp_p=int(vars_dict["interp_p"].get().strip() or "0"),
+            helix_direction=vars_dict["helix_direction"].get().strip() or DEFAULT_HELIX_DIRECTION,
             target_mode=vars_dict["target_mode"].get().strip() or "curvature_angle",
             curvature_angle_deg=float(vars_dict["curvature_angle_deg"].get().strip() or "0"),
             normal_angle_deg=None,

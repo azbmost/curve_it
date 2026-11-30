@@ -146,7 +146,11 @@ from typing import List, Tuple, Dict, Optional, Any
 import numpy as np
 
 APP_NAME = "curve_it"
-APP_VERSION = "V3_19"
+APP_VERSION = "V3_20"
+
+# Which way the helix runs along the curve (see helix_direction_hint).
+HELIX_DIRECTIONS = ("forward", "reverse", "legacy")
+DEFAULT_HELIX_DIRECTION = "forward"
 APP_TITLE = "AZBMOST Package Module #3 - Curve It: Sculpt PDB Structures Along Any 3D Curve"
 
 
@@ -860,9 +864,90 @@ def apply_curve_interpolation(points: np.ndarray,
     raise ValueError(f"Unknown interp_mode '{interp_mode}'. Use 'none', 'n', or 'p'.")
 
 
-def compute_helix_local_coords(coords: np.ndarray) -> Tuple[np.ndarray, np.ndarray,
-                                                           np.ndarray, np.ndarray,
-                                                           np.ndarray]:
+def principal_axis(coords: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Centroid and unit principal axis of an (N,3) array, the axis signed as numpy's eigh returns it."""
+    if coords.ndim != 2 or coords.shape[1] != 3:
+        raise ValueError("coords must be an (N,3) array")
+    center = coords.mean(axis=0)
+    rel = coords - center
+    cov = rel.T @ rel / coords.shape[0]
+    vals, vecs = np.linalg.eigh(cov)
+    axis = vecs[:, np.argmax(vals)]
+    return center, axis / np.linalg.norm(axis)
+
+
+def chain_sort_key(chain_id: str) -> Tuple[int, str]:
+    """PDB chain order: A-Z, then a-z, then 0-9, then any other ID; a blank chain ID last."""
+    cid = (chain_id or "").strip()
+    if not cid:
+        return (4, "")
+    first = cid[0]
+    if "A" <= first <= "Z":
+        return (0, cid)
+    if "a" <= first <= "z":
+        return (1, cid)
+    if "0" <= first <= "9":
+        return (2, cid)
+    return (3, cid)
+
+
+def helix_direction_hint(atoms: List["AtomRecord"], coords: np.ndarray,
+                         direction: str = DEFAULT_HELIX_DIRECTION,
+                         tol: float = 1.0) -> Tuple[Optional[np.ndarray], str]:
+    """Which way the helix runs along the curve, as a vector the helix axis must not point against.
+
+    direction:
+        - 'forward' (default): along the lowest chain (A before B; see chain_sort_key; chains of a
+          single residue are passed over while a longer chain exists) from its lowest to its highest
+          residue number, so that this chain's lowest-numbered residue goes to the start of the curve
+          (the seam of a closed curve). The vector runs from the centroid of that residue to the
+          centroid of the highest-numbered one. When the two lie within `tol` Angstrom of each other
+          along the axis (a hairpin, say), it runs from the lowest-numbered residue towards the centre
+          of the helix instead.
+        - 'reverse': the opposite of 'forward'.
+        - 'legacy': None, which keeps the principal axis exactly as numpy's eigh returns it, as Curve It
+          V3_19 and earlier did. Its sign is arbitrary, so the helix may run either way along the curve.
+
+    Returns (vector or None, a description for the log). When the chain sets no direction (one residue,
+    or ends level with the helix centre), the result is (None, ...) and the legacy sign is kept.
+    """
+    if direction not in HELIX_DIRECTIONS:
+        raise ValueError(f"helix direction must be one of {', '.join(HELIX_DIRECTIONS)}, not {direction!r}")
+    if direction == "legacy":
+        return None, "legacy: the principal axis as numpy returns it (Curve It V3_19 and earlier); its sign is arbitrary"
+
+    residues: Dict[str, Dict[Tuple[int, str], List[int]]] = {}
+    for i, atom in enumerate(atoms):
+        residues.setdefault(atom.chain_id, {}).setdefault((atom.res_seq, atom.i_code), []).append(i)
+    chains = sorted(residues, key=chain_sort_key)
+    longer = [c for c in chains if len(residues[c]) > 1]
+    chain = (longer or chains)[0]
+    keys = sorted(residues[chain], key=lambda k: (k[0], k[1]))
+    first, last = keys[0], keys[-1]
+    c_first = coords[residues[chain][first]].mean(axis=0)
+    c_last = coords[residues[chain][last]].mean(axis=0)
+    center, axis = principal_axis(coords)
+    label = "blank chain" if not chain.strip() else f"chain {chain}"
+    name = lambda key: f"{key[0]}{key[1].strip()}"  # noqa: E731
+    toward = c_last - c_first
+    if abs(float(toward @ axis)) >= tol:
+        how = f"{label} from residue {name(first)} to {name(last)}"
+    else:
+        toward = center - c_first
+        if abs(float(toward @ axis)) < tol:
+            return None, (f"{label} sets no direction (residues {name(first)} and {name(last)} lie level with "
+                          "the helix centre), so the principal axis keeps numpy's sign")
+        how = (f"{label} from residue {name(first)} towards the helix centre (residue {name(last)} lies at the "
+               "same end)")
+    if direction == "reverse":
+        return -toward, f"reverse: against {how}"
+    return toward, f"forward: {how}"
+
+
+def compute_helix_local_coords(coords: np.ndarray,
+                               toward: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray,
+                                                                             np.ndarray, np.ndarray,
+                                                                             np.ndarray]:
     """
     Given an (N,3) array of atom coordinates for a (roughly) straight helix,
     compute:
@@ -873,19 +958,17 @@ def compute_helix_local_coords(coords: np.ndarray) -> Tuple[np.ndarray, np.ndarr
         s_vals : (N,) projection of each atom along 'axis'
         local  : (N,3) radial offsets expressed in 'basis' coordinates
 
+    toward: when given (helix_direction_hint), the axis is turned to point along it, not against it;
+    None keeps the sign numpy's eigh returns (Curve It V3_19 and earlier, and Corner Curve It's
+    fallback for sides without a helical screw).
+
     For a perfectly straight helix, local[:,2] should be ~0 (all radial offsets
     lie in the plane perpendicular to the axis).
     """
-    if coords.ndim != 2 or coords.shape[1] != 3:
-        raise ValueError("coords must be an (N,3) array")
-
-    center = coords.mean(axis=0)
+    center, axis = principal_axis(coords)
     rel = coords - center
-
-    cov = rel.T @ rel / coords.shape[0]
-    vals, vecs = np.linalg.eigh(cov)
-    axis = vecs[:, np.argmax(vals)]
-    axis = axis / np.linalg.norm(axis)
+    if toward is not None and float(np.dot(axis, toward)) < 0.0:
+        axis = -axis
 
     tmp = np.array([1.0, 0.0, 0.0])
     if abs(np.dot(tmp, axis)) > 0.9:
@@ -1593,7 +1676,8 @@ def embed_helix_on_curve(atoms: List[AtomRecord],
                          helix_phase: float = 0.0,
                          twist: float = 0.0,
                          scale_anchor: str = "centroid",
-                         path_start: float = 0.0
+                         path_start: float = 0.0,
+                         helix_direction: str = DEFAULT_HELIX_DIRECTION,
                          ) -> Tuple[np.ndarray, np.ndarray, bool]:
     """
     Core geometry: map a straight helix onto a 3D curve.
@@ -1625,6 +1709,11 @@ def embed_helix_on_curve(atoms: List[AtomRecord],
     path_start  : for closed paths, a value in [0,1] choosing where along the
                   loop the helix starts (i.e. the location of the PDB seam).
                   Ignored for open paths.
+    helix_direction: which way the helix runs along the curve (helix_direction_hint):
+                  'forward' (default) puts the lowest chain's lowest-numbered
+                  residue at the start of the curve and runs that chain from low to
+                  high residue numbers along it; 'reverse' runs it the other way;
+                  'legacy' keeps the arbitrary principal-axis sign of V3_19 and earlier.
 
     Returns:
         new_coords         : (N,3) array of curved helix coordinates.
@@ -1635,7 +1724,8 @@ def embed_helix_on_curve(atoms: List[AtomRecord],
     """
     # ---- Helix decomposition ----
     coords = np.vstack([a.coord for a in atoms])
-    center, axis, basis, s_vals, local = compute_helix_local_coords(coords)
+    toward, direction_note = helix_direction_hint(atoms, coords, helix_direction)
+    center, axis, basis, s_vals, local = compute_helix_local_coords(coords, toward)
     s_min = float(s_vals.min())
     s_max = float(s_vals.max())
     helix_len = s_max - s_min
@@ -1644,6 +1734,7 @@ def embed_helix_on_curve(atoms: List[AtomRecord],
 
     print(f"[INFO] Helix axis length (Å): {helix_len:.3f}")
     print(f"[INFO] Helix axis direction: ({axis[0]:.3f}, {axis[1]:.3f}, {axis[2]:.3f})")
+    print(f"[INFO] Helix direction along the curve: {direction_note}")
 
     # ---- Apply linear twist along the helix axis (pre-mapping) ----
     twist_deg_total = float(twist)
@@ -2049,6 +2140,7 @@ def build_generation_remarks(
     interp_p: int,
     curve_components: Optional[str] = None,
     min_corner_angle: float = DEFAULT_MIN_CORNER_ANGLE,
+    helix_direction: str = DEFAULT_HELIX_DIRECTION,
 ) -> List[str]:
     """Build PDB REMARK lines describing how Curve It generated the file."""
     curve_source = curve_xyz_path if curve_xyz_path else "default planar ring curve"
@@ -2061,6 +2153,7 @@ def build_generation_remarks(
             f"Options: helix_phase={float(helix_phase):.6g} deg; "
             f"twist={float(twist):.6g} deg; path_start={float(path_start):.6g}."
         ),
+        f"Options: helix_direction={helix_direction}.",
         f"Options: interp_mode={interp_mode}; interp_n={int(interp_n)}; interp_p={int(interp_p)}.",
         f"Options: min_corner_angle={float(min_corner_angle):.6g} deg (interp_mode=n only).",
         "Method: principal-axis coordinates mapped onto the target curve with a rotation-minimizing frame and rigid atom-group transforms.",
@@ -2506,6 +2599,7 @@ def launch_gui() -> None:
     helix_phase_var = tk.StringVar(value="0.0")
     twist_var = tk.StringVar(value="0.0")
     path_start_var = tk.DoubleVar(value=0.0)
+    helix_direction_var = tk.StringVar(value=DEFAULT_HELIX_DIRECTION)
 
     # Curve interpolation (see interpolate_xyz.py)
     interp_mode_var = tk.StringVar(value="none")  # none | n | p
@@ -2658,7 +2752,7 @@ def launch_gui() -> None:
             "Reverse Curve It",
             "Recover a centerline XYZ from a curved PDB and the original straight PDB template.\n\n"
             "The tool reverses local atom-group transforms, keeping the curve in the curved model's coordinate frame, in Angstrom. It matches atoms by chain, residue, atom name and alternate location, so record order and serial numbers may change.\n\n"
-            "Use the complete original straight template. Curve It's saved REMARKs supply path type and extra twist when available. Without saved twist, the tool estimates it from the atomic coordinates; enter estimate to force this fit, or a number to use a known angle. The report gives the estimated signed total twist, an approximate standard error and group fit errors. Global phase needs no input.\n\n"
+            "Use the complete original straight template. Curve It's saved REMARKs supply path type, helix direction and extra twist when available. Without saved twist, the tool estimates it from the atomic coordinates; enter estimate to force this fit, or a number to use a known angle. The report gives the estimated signed total twist, an approximate standard error and group fit errors. Global phase needs no input.\n\n"
             "The output samples the occupied path. Original vertices, unused endpoints and gaps cannot be reconstructed from the two models. Closed curves omit the repeated first point; select closed when loading that XYZ into Curve It. Groups need at least three noncollinear matched atoms, so a CA-only or P-only model is insufficient."
         ),
         "corner_curve_it": (
@@ -2760,6 +2854,17 @@ def launch_gui() -> None:
             "Path Start",
             "For closed curves only, chooses where the PDB starts on the loop.\n\n"
             "0.0 uses the first curve point. 0.5 starts halfway around the loop. Open curves ignore this setting."
+        ),
+        "helix_direction": (
+            "Helix Direction",
+            "Which way the structure runs along the curve.\n\n"
+            "forward (default): along the lowest chain (A before B; A-Z, then a-z, then 0-9) from its lowest to its "
+            "highest residue number. That chain's first residue, residue 1 of chain A for a duplex, goes to the start "
+            "of the curve (the seam of a closed curve), and the chain runs the way the curve's points run.\n\n"
+            "reverse: the other way, so the chain runs against the curve's points.\n\n"
+            "legacy: the sign of the principal axis as numpy returns it, as in Curve It V3_19 and earlier. That sign "
+            "is arbitrary, so the structure may run either way. With legacy this version maps exactly as V3_19 did; "
+            "use it only to rebuild an older model."
         ),
         "output_pdb": (
             "Output PDB",
@@ -3789,7 +3894,7 @@ def launch_gui() -> None:
             return
 
         try:
-            from curve_it_lib import get_curve_it_phaseV5_1 as get_curve_it_phase
+            from curve_it_lib import get_curve_it_phaseV5_2 as get_curve_it_phase
         except Exception as e:
             messagebox.showerror("Tool not found", f"Failed to load the phase helper:\n{e}")
             return
@@ -3860,6 +3965,7 @@ def launch_gui() -> None:
             interp_mode=interp_mode_var.get(),
             interp_n=interp_n,
             interp_p=interp_p,
+            helix_direction=helix_direction_var.get(),
             target_mode="curvature_angle",
             curvature_angle_deg=0.0,
             normal_angle_deg=None,
@@ -4467,17 +4573,24 @@ def launch_gui() -> None:
     path_type_var.trace_add("write", update_path_type_widgets)
     update_path_type_widgets()
 
+    # Helix direction along the curve
+    param_label(param_frame, "Helix direction:", 4, 0)
+    helix_direction_menu = ui.OptionMenu(param_frame, helix_direction_var, *HELIX_DIRECTIONS)
+    helix_direction_menu.grid(row=4, column=1, sticky="we", pady=4)
+    help_button(param_frame, "helix_direction").grid(row=4, column=2, sticky="w", padx=(6, 0), pady=4)
+
     for col in (1, 4):
         param_frame.grid_columnconfigure(col, weight=1)
 
     mapping_hint = (
         "Hint: curve_to_helix scales the curve to the PDB axis length; none preserves native PDB spacing on the unscaled curve; "
         "helix_to_curve distributes the PDB over the full unscaled curve; numeric sets a curve target length without stretching PDB spacing. "
-        "path_start affects closed curves only; phase rotates cross-sections, and twist adds linear axial twist."
+        "path_start affects closed curves only; phase rotates cross-sections, and twist adds linear axial twist. "
+        "Helix direction forward runs the lowest chain from low to high residue numbers along the curve; reverse runs it back."
     )
     mapping_hint_label = ttk.Label(param_frame, text=mapping_hint, style="Hint.TLabel", wraplength=820,
                                    justify="left")
-    mapping_hint_label.grid(row=4, column=0, columnspan=6, sticky="w", pady=(8, 0))
+    mapping_hint_label.grid(row=5, column=0, columnspan=6, sticky="w", pady=(8, 0))
     param_frame.bind(
         "<Configure>", lambda event: mapping_hint_label.configure(wraplength=max(240, event.width - 36)), add="+"
     )
@@ -4607,6 +4720,7 @@ def launch_gui() -> None:
         interp_p: int,
         curve_components: Optional[str] = None,
         min_corner_angle: Optional[float] = None,
+        helix_direction: str = DEFAULT_HELIX_DIRECTION,
     ) -> str:
         """Return a copyable CLI equivalent for the current GUI run."""
         cmd = [
@@ -4631,6 +4745,8 @@ def launch_gui() -> None:
             cmd.extend(["--min-corner-angle", f"{float(min_corner_angle):g}"])
         if curve_components:
             cmd.extend(["--curve-components", curve_components])
+        if helix_direction != DEFAULT_HELIX_DIRECTION:
+            cmd.extend(["--helix-direction", helix_direction])
         cmd.extend(["-o", output_pdb])
         quoted = [shlex.quote(str(part)) for part in cmd]
         if len(" ".join(quoted)) <= 100:
@@ -4757,6 +4873,7 @@ def launch_gui() -> None:
             interp_p=interp_p_meta,
             curve_components=selected_component_arg,
             min_corner_angle=gui_min_corner_angle(),
+            helix_direction=helix_direction_var.get(),
         )
 
         try:
@@ -4780,6 +4897,7 @@ def launch_gui() -> None:
                     twist=twist_deg,
                     scale_anchor=anch_arg,
                     path_start=pstart,
+                    helix_direction=helix_direction_var.get(),
                 )
 
                 remark_lines = build_generation_remarks(
@@ -4796,6 +4914,7 @@ def launch_gui() -> None:
                     interp_p=interp_p_meta,
                     curve_components=selected_component_arg,
                     min_corner_angle=gui_min_corner_angle(),
+                    helix_direction=helix_direction_var.get(),
                 )
 
                 write_output_pdb(pdb_text, new_coords, out_path, remark_lines=remark_lines)
@@ -4826,6 +4945,7 @@ def run_corner_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
         ("--scale-mode", args.scale_mode, "curve_to_helix"), ("--helix_phase", args.helix_phase, 0.0),
         ("--twist", args.twist, 0.0), ("--path-start", args.path_start, 0.0),
         ("--interp-mode", args.interp_mode, "none"), ("--curve-components", args.curve_components, "all"),
+        ("--helix-direction", args.helix_direction, DEFAULT_HELIX_DIRECTION),
     ) if value != default]
     if ignored:
         print(f"[INFO] Corner mode solves its own arcs, phases and twists, so it ignores {', '.join(ignored)}.")
@@ -4973,6 +5093,19 @@ def main(argv: Optional[List[str]] = None) -> None:
               "for the helix, as a fraction in [0,1]. 0.0 uses the first point "
               "in the XYZ file as the seam; 0.5 moves the break halfway around "
               "the loop. Ignored for open curves."),
+    )
+    parser.add_argument(
+        "--helix-direction",
+        choices=list(HELIX_DIRECTIONS),
+        default=DEFAULT_HELIX_DIRECTION,
+        help=("Which way the helix runs along the curve. 'forward' (default): along "
+              "the lowest chain (A before B; A-Z, then a-z, then 0-9) from its lowest "
+              "to its highest residue number, so that this chain's first residue "
+              "(residue 1 of chain A, typically) goes to the start of the curve (the "
+              "seam of a closed curve). 'reverse': the other "
+              "way. 'legacy': the principal axis's sign as numpy returns it, which is "
+              "arbitrary, as in Curve It V3_19 and earlier; with it this version maps "
+              "exactly as V3_19 did, to rebuild an older model. Corner mode ignores it."),
     )
     parser.add_argument(
         "--interp-mode",
@@ -5331,7 +5464,8 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     print(f"[INFO] Embedding helix along curve (scale_mode={args.scale_mode}, "
           f"path_type={args.path_type}, helix_phase={args.helix_phase}, "
-          f"twist={args.twist}, path_start={args.path_start})")
+          f"twist={args.twist}, path_start={args.path_start}, "
+          f"helix_direction={args.helix_direction})")
 
     new_coords, scaled_curve_pts, scaling_applied = embed_helix_on_curve(
         atoms,
@@ -5342,6 +5476,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         twist=args.twist,
         scale_anchor=args.scale_anchor,
         path_start=args.path_start,
+        helix_direction=args.helix_direction,
     )
 
     # Report total curvature and writhe of the (scaled) curve when possible
@@ -5387,6 +5522,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         interp_p=args.interp_p,
         curve_components=curve_component_selection_label,
         min_corner_angle=args.min_corner_angle,
+        helix_direction=args.helix_direction,
     )
 
     write_rescaled_curve_xyz(curve_xyz_path, scaled_curve_pts, scaling_applied)

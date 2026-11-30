@@ -119,6 +119,14 @@ Add phase and twist:
 python3 curve_it.py input.pdb curve.xyz --helix_phase 90 --twist 360
 ```
 
+Choose which way the structure runs along the curve:
+
+```bash
+python3 curve_it.py input.pdb curve.xyz --helix-direction reverse
+```
+
+`--helix-direction forward`, the default from V3_20, runs the lowest chain (A before B; A-Z, then a-z, then 0-9; chains of one residue are passed over) from its lowest to its highest residue number along the curve. That chain's first residue, residue 1 of chain A for a duplex built by BNP_NA, goes to the start of the curve (the seam of a closed curve), whichever way the input PDB points. If the chain's first and last residues sit at the same end of the helix, as in a hairpin, its first residue still goes to the start. `reverse` runs the structure the other way. `legacy` keeps the principal axis's sign exactly as numpy returns it, as Curve It V3_19 and earlier did. That sign is arbitrary, so the structure could run either way. With `legacy`, V3_20 maps exactly as V3_19 did, atom for atom; use it only to rebuild an older model (one made by a much older version can also differ for other reasons). The run log names the chain and residues that set the direction, and the output's REMARK 900 lines record the option (`helix_direction=...`). The GUI has the same choice under **Mapping parameters** (**Helix direction**). Corner mode sets each side's direction from its residues and ignores the option.
+
 Interpolate the curve before fitting:
 
 ```bash
@@ -272,6 +280,8 @@ Use the **complete original straight template**, with its original coordinates a
 
 `--path-type auto` reads Curve It's saved REMARKs, otherwise uses `open`. Extra axial twist is read from those REMARKs when available; **without saved twist, it is estimated from the two models' atomic coordinates**. `--estimate-twist` forces a geometric estimate even when a saved value exists, and `--twist DEG` uses an explicit known angle instead. These two options are mutually exclusive. The report states the twist's source: `metadata`, `estimated`, or `explicit`. In the GUI, **Extra twist (deg)** takes `auto`, `estimate`, or a number such as `360`.
 
+`--helix-direction auto` (Reverse Curve It 1.2.0, the default) orients the template axis the way the forward run did, so the output points run along the curve the way the original curve's points did. It reads `helix_direction` from Curve It's REMARKs; a model whose REMARKs predate the option (Curve It V3_19 and earlier) gets `legacy`, and a model without Curve It REMARKs, one saved by Phenix for example, gets `forward`, Curve It's default. Give `forward`, `reverse` or `legacy` (**Helix direction** in the window) when you know which the forward run used. Whichever is chosen, running Curve It on the recovered curve with the same direction rebuilds the model.
+
 Twist estimation searches signed **total extra twist in degrees**, retaining whole turns, within `--twist-range MIN MAX` (default `-3600 3600`, ten turns in either direction). Widen that range for larger twists; the GUI's **Twist search range (deg)** takes the same two bounds separated by a comma. Curve It applies a different extra rotation to each atom according to its axial station, before the common group transform. The estimator varies that same per-atom twist and fits each group's rotation and translation at every trial value, minimizing the total squared atomic coordinate residual. This uses the within-group geometry and avoids confusing extra twist with curve bending, global phase, frame holonomy or repeated traversals. It requires only NumPy. The search samples the requested interval and refines each sampled local minimum. The result is a best fit **within that stated interval**, rather than a guarantee against aliases outside it.
 
 An estimate is written into the console/GUI report and the XYZ comments, alongside an **approximate standard error** in degrees. This comes from the curvature of the minimized residual and the residual coordinate variance, with a floor for PDB rounding. It describes local fit noise under the uniform extra-twist model; refinement, nonuniform twist or a different template can bias it beyond that error. The tool stops instead of writing an arbitrary estimate when the geometry is uninformative, competing twist values fit within the noise, or the best fit/its uncertainty reaches a search bound. If a group has no internal axial span, its twist can be absorbed entirely by its fitted rigid rotation; a model consisting only of such groups cannot be estimated by this method. Enter a known `--twist` to bypass estimation, or narrow an ambiguous search using independent knowledge of the model. A failed estimate does not overwrite an existing output XYZ.
@@ -282,14 +292,14 @@ This recovers the **occupied, mapped path**, at the groups' stations, rather tha
 
 **Corner Curve It...** curves a helix whose corners are already built, each side on its own arc in one plane and each corner in or out of phase with the curve; see [Helix With Corners](#helix-with-corners-corner-mode). **Detect** fills in the corners and lists the sides and bends, **Check phases** reports the extra twist each side needs and the lengths that would need less, and **Run** writes the curved PDB. **Arc radius** is greyed out and shows `solved` for a closed ring.
 
-**Get phase** beside the main **Phase (deg)** field opens `curve_it_lib/get_curve_it_phaseV5_1.py`. Its atom-selection area can use a single real PDB atom, the centroid of multiple individually selected real atoms, or a virtual source-space `x,y,z` point that does not exist in the PDB. Choose **Real atom(s)** and set the number of selection rows, or choose **Virtual atom** and enter coordinates in Angstrom. The computed phase transfers back to the main GUI automatically.
+**Get phase** beside the main **Phase (deg)** field opens `curve_it_lib/get_curve_it_phaseV5_2.py`. Its atom-selection area can use a single real PDB atom, the centroid of multiple individually selected real atoms, or a virtual source-space `x,y,z` point that does not exist in the PDB. Choose **Real atom(s)** and set the number of selection rows, or choose **Virtual atom** and enter coordinates in Angstrom. The computed phase transfers back to the main GUI automatically. The phase depends on which way the structure runs along the curve, so the helper takes the main window's **Helix direction** (`--helix-direction` on its command line) and puts it in the Curve It command it suggests.
 
 The helper can also be run directly. Repeat `--real-atom CHAIN:RESSEQ:ATOM_NAME` to use a centroid; use `_` for a blank chain. Supplying `--virtual-atom` selects virtual-atom mode automatically.
 
 ```bash
-python3 curve_it_lib/get_curve_it_phaseV5_1.py input.pdb curve.xyz \
+python3 curve_it_lib/get_curve_it_phaseV5_2.py input.pdb curve.xyz \
     --virtual-atom 10,5,3 --target-mode curvature_angle
-python3 curve_it_lib/get_curve_it_phaseV5_1.py input.pdb curve.xyz \
+python3 curve_it_lib/get_curve_it_phaseV5_2.py input.pdb curve.xyz \
     --real-atom A:12:P --real-atom B:12:P --target-mode curvature_angle
 ```
 
@@ -702,7 +712,7 @@ Supporting scripts live in `curve_it_lib/`:
 - `cal_xyz_local_curvature_torsionV3_1.py`
 - `generate_helix_xyzV2.py`
 - `generate_sc_xyzV3_9.py`
-- `get_curve_it_phaseV5_1.py`
+- `get_curve_it_phaseV5_2.py`
 - `curved_connectorV3_4.py`
 - `plane_itV3_8.py` (versioned Plane It implementation; use `plane_it.py` as the stable launcher)
 - `kp2xyz.py`

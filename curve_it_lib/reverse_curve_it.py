@@ -29,7 +29,7 @@ if __package__ in (None, ""):
 import curve_it
 
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 DEFAULT_TWIST_RANGE = (-3600.0, 3600.0)
 
 
@@ -58,6 +58,8 @@ class RecoveryResult:
     notes: List[str]
     twist_source: str = "explicit"
     twist_estimate: Optional[TwistEstimate] = None
+    helix_direction: str = "forward"
+    direction_source: str = "explicit"
 
     @property
     def rmsd(self) -> float:
@@ -123,7 +125,11 @@ def _mapping_metadata(text: str) -> dict:
         if started:
             lines.append(body)
     joined = " ".join(lines)
-    return dict(re.findall(r"\b(path_type|twist)\s*=\s*([^;\s]+)", joined))
+    found = {key: value.rstrip(".") if key == "helix_direction" else value
+             for key, value in re.findall(r"\b(path_type|twist|helix_direction)\s*=\s*([^;\s]+)", joined)}
+    if started:
+        found["_curve_it_block"] = "yes"
+    return found
 
 
 def _fit_axis_point(source: np.ndarray, target: np.ndarray):
@@ -279,7 +285,8 @@ def estimate_extra_twist(source_groups, target_groups, axis_length,
 def recover_curve(curved_text: str, template_text: str,
                   path_type: str = "auto", twist: Optional[float] = None,
                   allow_missing_atoms: bool = False, estimate_twist: bool = False,
-                  twist_range: Tuple[float, float] = DEFAULT_TWIST_RANGE) -> RecoveryResult:
+                  twist_range: Tuple[float, float] = DEFAULT_TWIST_RANGE,
+                  helix_direction: str = "auto") -> RecoveryResult:
     """Recover axis samples in the curved PDB's coordinates, in Angstrom.
 
     Atom identity, PCA, group membership, and group stations all come from the
@@ -287,6 +294,11 @@ def recover_curve(curved_text: str, template_text: str,
     this never recomputes the axis or group centers on the surviving subset.
     Samples follow increasing template principal-axis coordinate, matching the
     forward mapper's traversal even for antiparallel strands.
+
+    helix_direction is the forward run's --helix-direction, which orients that
+    axis. 'auto' reads it from Curve It's REMARKs; a file whose REMARKs predate
+    the option (Curve It V3_19 and earlier) gets 'legacy', and a file without
+    Curve It REMARKs gets Curve It's default, 'forward'.
     """
     template, source_index = _read_atoms(template_text, "Straight template")
     curved, target_index = _read_atoms(curved_text, "Curved model")
@@ -312,6 +324,19 @@ def recover_curve(curved_text: str, template_text: str,
         raise ValueError("path_type must be auto, open, or closed.")
     if estimate_twist and twist is not None:
         raise ValueError("Choose either --estimate-twist or an explicit --twist, not both.")
+    direction_source = "explicit"
+    if helix_direction == "auto":
+        if "helix_direction" in metadata:
+            helix_direction, direction_source = metadata["helix_direction"], "metadata"
+        elif "_curve_it_block" in metadata:
+            helix_direction = "legacy"
+            direction_source = "Curve It REMARKs without helix_direction (V3_19 or earlier)"
+        else:
+            helix_direction = curve_it.DEFAULT_HELIX_DIRECTION
+            direction_source = "Curve It's default (no Curve It REMARKs)"
+    if helix_direction not in curve_it.HELIX_DIRECTIONS:
+        raise ValueError("helix_direction must be auto, " + ", ".join(curve_it.HELIX_DIRECTIONS)
+                         + f"; not {helix_direction!r}.")
     twist_source = "explicit"
     if twist is None and not estimate_twist and "twist" in metadata:
         twist = float(metadata["twist"])
@@ -320,7 +345,9 @@ def recover_curve(curved_text: str, template_text: str,
         raise ValueError("Twist must be a finite number of degrees.")
 
     coords = np.array([atom.coord for atom in template])
-    _, _, _, s, local = curve_it.compute_helix_local_coords(coords)
+    toward, direction_note = curve_it.helix_direction_hint(template, coords, helix_direction)
+    _, _, _, s, local = curve_it.compute_helix_local_coords(coords, toward)
+    notes.append(f"Template axis oriented: {direction_note}.")
     s_min = float(s.min())
     axis_length = float(np.ptp(s))
     if axis_length <= 1e-6:
@@ -418,7 +445,8 @@ def recover_curve(curved_text: str, template_text: str,
                  "Multiple wraps remain multiple traversals in the output.")
     return RecoveryResult(points, stations, errors, sizes, axis_length, path_type,
                           twist, len(source_index) - len(missing), len(missing),
-                          len(extra), skipped, notes, twist_source, estimate)
+                          len(extra), skipped, notes, twist_source, estimate,
+                          helix_direction, direction_source)
 
 
 def default_output_path(curved_path: str) -> str:
@@ -450,6 +478,7 @@ def describe(result: RecoveryResult, points: Optional[np.ndarray] = None) -> str
         f"{result.stations[-1]:.6f} A",
         f"Path type: {result.path_type}; extra twist: {result.twist:g} deg",
         f"Twist source: {result.twist_source}",
+        f"Helix direction: {result.helix_direction} ({result.direction_source})",
     ] + estimate_report + [
         f"Output: {len(points)} points; polyline length: {length:.6f} A",
         "Coordinates are in the curved PDB's frame, in Angstrom.",
@@ -460,7 +489,8 @@ def recover_files(curved_path: str, template_path: str, output_path: Optional[st
                   path_type: str = "auto", twist: Optional[float] = None,
                   points: Optional[int] = None, allow_missing_atoms: bool = False,
                   estimate_twist: bool = False,
-                  twist_range: Tuple[float, float] = DEFAULT_TWIST_RANGE):
+                  twist_range: Tuple[float, float] = DEFAULT_TWIST_RANGE,
+                  helix_direction: str = "auto"):
     curved = Path(curved_path).expanduser().resolve()
     template = Path(template_path).expanduser().resolve()
     output = Path(output_path or default_output_path(str(curved))).expanduser().resolve()
@@ -468,7 +498,8 @@ def recover_files(curved_path: str, template_path: str, output_path: Optional[st
         if output == source or (output.exists() and os.path.samefile(output, source)):
             raise ValueError("Output XYZ must not overwrite either input PDB.")
     result = recover_curve(curved.read_text(), template.read_text(), path_type,
-                           twist, allow_missing_atoms, estimate_twist, twist_range)
+                           twist, allow_missing_atoms, estimate_twist, twist_range,
+                           helix_direction)
     out_points = result.points
     if points is not None:
         out_points = curve_it.apply_curve_interpolation(
@@ -499,6 +530,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--path-type", choices=("auto", "open", "closed"), default="auto",
                         help="Auto reads Curve It REMARKs, otherwise open. XYZ does not "
                              "store closure; select this path type when reloading it.")
+    parser.add_argument("--helix-direction", choices=("auto",) + tuple(curve_it.HELIX_DIRECTIONS),
+                        default="auto",
+                        help="The forward run's --helix-direction, which sets the order of "
+                             "the output points. Auto reads Curve It's REMARKs; REMARKs from "
+                             "Curve It V3_19 or earlier mean legacy, and a file without Curve "
+                             "It REMARKs gets forward, Curve It's default.")
     twist_mode = parser.add_mutually_exclusive_group()
     twist_mode.add_argument("--twist", type=float, default=None,
                             help="Use this extra axial twist, in degrees. Default: read "
@@ -532,7 +569,7 @@ def run_gui(args=None) -> int:
     args = args or build_parser().parse_args([])
     root = tk.Tk()
     root.title("Reverse Curve It - recover a curve from a PDB model")
-    # The form stays on the window's own grid (rows 1-8), so the header takes
+    # The form stays on the window's own grid (rows 1-9), so the header takes
     # row 0, with its hairline just under it and a gap before the first field.
     # The tool's own one-line description is the header's subtitle.
     header = ui.tool_window(
@@ -548,6 +585,7 @@ def run_gui(args=None) -> int:
         "output": tk.StringVar(value=args.output or (
             default_output_path(args.curved_pdb) if args.curved_pdb else "")),
         "path": tk.StringVar(value=args.path_type),
+        "direction": tk.StringVar(value=getattr(args, "helix_direction", "auto")),
         "twist": tk.StringVar(value="estimate" if args.estimate_twist else
                               "auto" if args.twist is None else str(args.twist)),
         "range": tk.StringVar(value=f"{args.twist_range[0]:g}, {args.twist_range[1]:g}"),
@@ -565,6 +603,12 @@ def run_gui(args=None) -> int:
         "path": "Auto reads Curve It's path_type REMARK, otherwise uses open. Choose "
                 "closed for a loop; its first point is not repeated. When loading the "
                 "XYZ into Curve It, select the same path type there.",
+        "direction": "Which way the forward run sent the structure along the curve "
+                     "(Curve It's Helix direction); it sets the order of the output "
+                     "points. Auto reads Curve It's REMARK: models from Curve It V3_19 "
+                     "or earlier get legacy, and a model without Curve It REMARKs (one "
+                     "saved by Phenix, say) gets forward, Curve It's default. Choose "
+                     "the direction yourself if you know it.",
         "twist": "Enter auto to read Curve It's saved twist, or estimate it from the "
                  "two models when it was not saved. Enter estimate to always fit the "
                  "atomic coordinates, even if a saved twist exists. The report gives "
@@ -617,14 +661,17 @@ def run_gui(args=None) -> int:
 
         ttk.Button(root, text="Browse...", command=browse).grid(row=row, column=2, padx=(8, 0), pady=3)
         help_button(key, row)
-    for row, key, label in ((4, "path", "Path type"), (5, "twist", "Extra twist (deg)"),
-                            (6, "range", "Twist search range (deg)"),
-                            (7, "points", "Output points")):
+    for row, key, label in ((4, "path", "Path type"), (5, "direction", "Helix direction"),
+                            (6, "twist", "Extra twist (deg)"),
+                            (7, "range", "Twist search range (deg)"),
+                            (8, "points", "Output points")):
         ttk.Label(root, text=label, style="Field.TLabel").grid(
             row=row, column=0, sticky="w", padx=(20, 12), pady=3)
-        if key == "path":
+        if key in ("path", "direction"):
+            choices = (("auto", "open", "closed") if key == "path"
+                       else ("auto",) + tuple(curve_it.HELIX_DIRECTIONS))
             widget = ttk.Combobox(root, textvariable=values[key], state="readonly",
-                                  values=("auto", "open", "closed"), width=12)
+                                  values=choices, width=12)
         else:
             widget = ttk.Entry(root, textvariable=values[key], width=24 if key == "range" else 14)
             if key == "range":
@@ -632,9 +679,9 @@ def run_gui(args=None) -> int:
         widget.grid(row=row, column=1, sticky="w", pady=3)
         help_button(key, row)
     ttk.Checkbutton(root, text="Allow missing / extra atoms (fit shared IDs)",
-                    variable=values["missing"]).grid(row=8, column=0, columnspan=3,
+                    variable=values["missing"]).grid(row=9, column=0, columnspan=3,
                                                      sticky="w", padx=(20, 0), pady=(6, 3))
-    help_button("missing", 8)
+    help_button("missing", 9)
 
     def update_range_state(*_):
         estimated = values["twist"].get().strip().lower() in ("", "auto", "estimate")
@@ -670,7 +717,8 @@ def run_gui(args=None) -> int:
                 values["path"].get(),
                 None if automatic else float(twist_text),
                 None if point_text in ("", "keep") else int(point_text),
-                values["missing"].get(), estimate, search_range)
+                values["missing"].get(), estimate, search_range,
+                values["direction"].get())
             values["output"].set(output)
             log.configure(state="normal")
             log.delete("1.0", "end")
@@ -701,7 +749,7 @@ def main(argv=None) -> int:
         _, output, report = recover_files(
             args.curved_pdb, args.template_pdb, args.output, args.path_type,
             args.twist, args.points, args.allow_missing_atoms,
-            args.estimate_twist, args.twist_range)
+            args.estimate_twist, args.twist_range, args.helix_direction)
         print(report)
         print(f"Wrote: {output}")
         return 0
