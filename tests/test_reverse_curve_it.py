@@ -478,9 +478,14 @@ class GuiTests(unittest.TestCase):
             root.withdraw()
 
             def exercise():
+                # Find the two fields by their labels: their grid rows change
+                # whenever a field is added above them.
+                rows = {w.cget("text"): int(w.grid_info()["row"]) for w in root.winfo_children()
+                        if w.winfo_class() == "TLabel"}
                 entries = {int(w.grid_info()["row"]): w for w in root.winfo_children()
                            if w.winfo_class() == "TEntry"}
-                twist, bounds = entries[5], entries[6]
+                twist = entries[rows["Extra twist (deg)"]]
+                bounds = entries[rows["Twist search range (deg)"]]
                 button = [w for w in descendants(root) if w.winfo_class() == "TButton"
                           and w.cget("text") == "Recover curve"][0]
                 self.assertEqual(twist.get(), "estimate")
@@ -532,9 +537,11 @@ class GuiTests(unittest.TestCase):
             def exercise():
                 root.update_idletasks()
                 buttons = [w for w in descendants(root) if w.winfo_class() == "TButton"]
-                # The field help buttons are the themed round "?" buttons.
+                # The field help buttons are the themed round "?" buttons, one for each
+                # of the nine fields: the three files, path type, helix direction,
+                # extra twist, twist search range, output points and missing atoms.
                 helps = [w for w in descendants(root) if isinstance(w, azbmost_ui.HelpButton)]
-                self.assertEqual(len(helps), 8)
+                self.assertEqual(len(helps), 9)
                 for button in helps:
                     button.invoke()
                 [w for w in buttons if w.cget("text") == "Recover curve"][0].invoke()
@@ -550,7 +557,9 @@ class GuiTests(unittest.TestCase):
                         mock.patch("tkinter.messagebox.showinfo") as showinfo:
                     reverse.run_gui(args)
                 showerror.assert_not_called()
-                self.assertEqual(showinfo.call_count, 8)
+                self.assertEqual(showinfo.call_count, 9)
+                self.assertTrue(any("Helix direction" in call.args[1]
+                                    for call in showinfo.call_args_list))
             finally:
                 root.destroy()
 
