@@ -26,6 +26,7 @@ The icon artwork is in azbmost_icons.py beside this file.
 """
 from __future__ import annotations
 
+import math
 import sys
 import tkinter as tk
 import tkinter.font as tkfont
@@ -40,7 +41,7 @@ except ImportError:
     except ImportError:
         _icons = None  # icons fall back to plain tiles
 
-UI_VERSION = "1.2.0"
+UI_VERSION = "1.3.0"
 THEME_NAME = "azbmost"
 
 # ---------------------------------------------------------------- colours
@@ -334,6 +335,7 @@ def _configure_styles(style: ttk.Style) -> None:
                   indicatorforeground=[("disabled", C.DISABLED), ("selected", "#ffffff")],
                   foreground=[("disabled", C.DISABLED)],
                   background=[("active", C.BG)])
+    _install_check_box(style)
     # Segmented control: radio buttons without the dot.
     style.layout("Segment.TRadiobutton", [
         ("Radiobutton.border", {"sticky": "nswe", "children": [
@@ -434,6 +436,223 @@ def _configure_styles(style: ttk.Style) -> None:
     style.configure("TPanedwindow", background=C.BORDER)
     style.configure("Sash", sashthickness=6, gripcount=0, background=C.BG, bordercolor=C.BG,
                     lightcolor=C.BG, darkcolor=C.BG)
+
+
+# ------------------------------------------------------------- check boxes
+# clam draws a selected check box as a crossed square, and an image indicator
+# would be drawn pixel-doubled (soft) on a Retina screen by Tk 8.6. So the
+# TCheckbutton layout keeps only an empty spacer where the indicator was, and
+# a small canvas over that spacer draws the box and its check mark as vector
+# art, crisp at any scale. The widget stays an ordinary ttk.Checkbutton: same
+# class, options, variable, command and keyboard handling.
+CHECK_BOX = 15        # box size, points
+CHECK_GAP = 7         # space between the box and the label, points
+CHECK_MARGIN = 1.5    # room around the box inside its canvas (a canvas clips its last point)
+CHECK_CANVAS = int(CHECK_BOX + 2 * CHECK_MARGIN + 0.5)
+CHECK_ELEMENT = "Azb.Checkbutton.box"
+
+
+def _install_check_box(style: ttk.Style) -> None:
+    master = style.master
+    try:
+        holder = master._root()
+    except Exception:
+        holder = master
+    spacer = getattr(holder, "_azbmost_check_spacer", None)
+    if spacer is None:
+        spacer = tk.PhotoImage(master=master, width=CHECK_CANVAS, height=CHECK_CANVAS)
+        try:
+            holder._azbmost_check_spacer = spacer
+        except Exception:
+            pass
+    try:
+        style.element_create(CHECK_ELEMENT, "image", spacer, sticky="w",
+                             width=int(CHECK_CANVAS - CHECK_MARGIN + CHECK_GAP), height=CHECK_CANVAS)
+    except tk.TclError:
+        pass  # already made in this theme
+    style.layout("TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
+        (CHECK_ELEMENT, {"side": "left", "sticky": ""}),
+        ("Checkbutton.focus", {"side": "left", "sticky": "w", "children": [
+            ("Checkbutton.label", {"sticky": "nswe"})]})]})])
+
+
+def _round_rect_points(x0: float, y0: float, x1: float, y1: float, r: float, steps: int = 10) -> List[float]:
+    pts: List[float] = []
+    for cx, cy, start in ((x1 - r, y0 + r, -90.0), (x1 - r, y1 - r, 0.0), (x0 + r, y1 - r, 90.0),
+                          (x0 + r, y0 + r, 180.0)):
+        for i in range(steps + 1):
+            a = math.radians(start + 90.0 * i / steps)
+            pts += [cx + r * math.cos(a), cy + r * math.sin(a)]
+    return pts
+
+
+class _CheckMark(tk.Canvas):
+    """The vector box and check mark drawn over a check button's spacer.
+
+    It has no invoke(): it is not a button of its own. A click on it toggles
+    the check button underneath, exactly as a click on the label does.
+    """
+
+    def __init__(self, check: tk.Misc, bg: str) -> None:
+        size = CHECK_CANVAS
+        super().__init__(check, width=size, height=size, background=bg, highlightthickness=0,
+                         borderwidth=0, takefocus=0)
+        self.check = check
+        self.signature: Optional[tuple] = None
+        self.hover = False
+        self.pressed = False
+        self.bind("<Enter>", lambda _e: self._set(hover=True), add="+")
+        self.bind("<Leave>", lambda _e: self._set(hover=False, pressed=False), add="+")
+        self.bind("<ButtonPress-1>", lambda _e: self._set(pressed=True), add="+")
+        self.bind("<ButtonRelease-1>", self._release, add="+")
+
+    def _set(self, **flags) -> None:
+        for key, value in flags.items():
+            setattr(self, key, value)
+        _refresh_check(self.check)
+
+    def _release(self, event: tk.Event) -> None:
+        inside = 0 <= event.x <= int(self.cget("width")) and 0 <= event.y <= int(self.cget("height"))
+        self.pressed = False
+        try:
+            if inside and not self.check.instate(["disabled"]):
+                self.check.invoke()
+        except tk.TclError:
+            return
+        _refresh_check(self.check)
+
+    def draw(self, selected: bool, disabled: bool, active: bool, focus: bool) -> None:
+        # An unset (tristate) check button shows an empty box, as it always has.
+        self.delete("all")
+        x0 = y0 = CHECK_MARGIN
+        x1 = y1 = CHECK_MARGIN + CHECK_BOX
+        on = selected
+        if disabled:
+            fill, outline, mark = (C.ACCENT_SOFT_2, C.ACCENT_SOFT_2, "#ffffff") if on else (C.DISABLED_BG, C.BORDER, "")
+        elif on:
+            fill = C.ACCENT_PRESSED if self.pressed else (C.ACCENT_HOVER if active else C.ACCENT)
+            outline, mark = (C.ACCENT_PRESSED if (active or focus) else C.ACCENT_HOVER), "#ffffff"
+        else:
+            fill = C.ACCENT_SOFT if self.pressed else "#ffffff"
+            outline, mark = (C.ACCENT if (active or focus) else C.BORDER_HOVER), ""
+        self.create_polygon(_round_rect_points(x0, y0, x1, y1, 3.5), fill=fill, outline=outline, width=1)
+        if mark:
+            self.create_line(x0 + 3.6, y0 + 7.9, x0 + 6.3, y0 + 10.6, x0 + 11.5, y0 + 4.9, fill=mark, width=2.0,
+                             capstyle="round", joinstyle="round")
+
+
+def _uses_check_box(widget: tk.Misc) -> bool:
+    """True when the widget's style draws the spacer (not, say, a Toolbutton)."""
+    try:
+        name = str(widget.cget("style")) or widget.winfo_class()
+    except tk.TclError:
+        return False
+    holder = widget._root()
+    cache = getattr(holder, "_azbmost_check_layouts", None)
+    if cache is None:
+        cache = {}
+        holder._azbmost_check_layouts = cache
+    if name not in cache:
+        style = ttk.Style(widget)
+        probe, found = name, False
+        while probe:
+            try:
+                layout = style.layout(probe)
+            except tk.TclError:
+                layout = None
+            if layout:
+                found = CHECK_ELEMENT in repr(layout)
+                break
+            probe = probe.split(".", 1)[1] if "." in probe else ""
+        cache[name] = found
+    return cache[name]
+
+
+def _check_background(widget: tk.Misc) -> str:
+    try:
+        name = str(widget.cget("style")) or widget.winfo_class()
+        value = ttk.Style(widget).lookup(name, "background", ["!active"])
+        return str(value) if value else C.BG
+    except tk.TclError:
+        return C.BG
+
+
+def _refresh_check(widget: tk.Misc) -> None:
+    box = getattr(widget, "_azb_check_mark", None)
+    if box is None:
+        return
+    try:
+        signature = (widget.instate(["selected"]), widget.instate(["disabled"]),
+                     widget.instate(["active"]) or box.hover, widget.instate(["focus"]), box.pressed,
+                     _check_background(widget))
+    except tk.TclError:
+        return
+    if signature == box.signature:
+        return
+    box.signature = signature
+    if str(box.cget("background")) != signature[5]:
+        box.configure(background=signature[5])
+    box.draw(*signature[:4])
+
+
+def _left_padding(widget: tk.Misc) -> int:
+    try:
+        pad = widget.cget("padding")
+        if not pad:
+            name = str(widget.cget("style")) or widget.winfo_class()
+            pad = ttk.Style(widget).lookup(name, "padding")
+        parts = str(pad).replace("{", " ").replace("}", " ").split()
+        return int(round(widget.winfo_fpixels(parts[0]))) if parts else 0
+    except (tk.TclError, ValueError):
+        return 0
+
+
+def _on_check_map(event: tk.Event) -> None:
+    widget = event.widget
+    if isinstance(widget, str) or getattr(widget, "_azb_check_mark", None) is not None:
+        return
+    try:
+        if not _uses_check_box(widget):
+            return
+        box = _CheckMark(widget, _check_background(widget))
+        box.place(x=_left_padding(widget), rely=0.5, anchor="w")
+    except tk.TclError:
+        return
+    widget._azb_check_mark = box
+    for sequence in ("<Enter>", "<Leave>", "<FocusIn>", "<FocusOut>", "<ButtonRelease-1>", "<KeyRelease-space>"):
+        widget.bind(sequence, lambda _e, w=widget: w.after_idle(_refresh_check, w), add="+")
+    _refresh_check(widget)
+    holder = widget._root()
+    checks = getattr(holder, "_azbmost_checks", None)
+    if checks is None:
+        checks = []
+        holder._azbmost_checks = checks
+        holder.after(150, _poll_checks, holder)
+    checks.append(widget)
+
+
+def _poll_checks(holder: tk.Misc) -> None:
+    """Follow changes code makes without an event (a variable set, a box
+    greyed out by a mode): every 150 ms, redraw any box whose state moved."""
+    checks = getattr(holder, "_azbmost_checks", [])
+    alive = []
+    for widget in checks:
+        try:
+            if not widget.winfo_exists():
+                continue
+        except tk.TclError:
+            continue
+        alive.append(widget)
+        try:
+            if widget.winfo_ismapped():
+                _refresh_check(widget)
+        except tk.TclError:
+            pass
+    checks[:] = alive
+    try:
+        holder.after(150, _poll_checks, holder)
+    except tk.TclError:
+        pass
 
 
 def _configure_options(root: tk.Misc) -> None:
@@ -571,6 +790,7 @@ def apply_theme(root: tk.Misc, module: Optional[str] = None) -> ttk.Style:
     if not getattr(tk_root, "_azbmost_toplevel_hook", False):
         try:
             tk_root.bind_class("Toplevel", "<Map>", lambda event: _on_toplevel_map(event), add="+")
+            tk_root.bind_class("TCheckbutton", "<Map>", _on_check_map, add="+")
             tk_root._azbmost_toplevel_hook = True
         except Exception:
             pass
