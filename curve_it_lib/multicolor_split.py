@@ -22,12 +22,14 @@ solids that tile the whole molmap surface EXACTLY, for multicolour printing
                                                              # where the support touches
     python3 multicolor_split.py MODEL.pdb --blobs --sticks ...  # + sticks of the last part
                                                                # into the blobs, along bonds
+    python3 multicolor_split.py MODEL.pdb --blobs --rest-by-chain ...  # + the last part divided
+                                                                      # between its chains
 
 This is Curve It's "Multicolor Split..." tool; it also runs on its own.  In the
 GUI every field, checkbox and group of buttons has a round ? that opens an
 explanation of the setting, with an example for every entry field.  The GUI greys
-out what the ticked boxes leave unused: Pads, Sticks and Blob skin until Blob
-parts is ticked (Sticks also until the parts are atom selections), and the pad
+out what the ticked boxes leave unused: Divide the rest by chain, Pads, Sticks and
+Blob skin until Blob parts is ticked (Sticks also until the parts are atom selections), and the pad
 and stick settings until their box is ticked; ticking Blob parts ticks Pads and
 Sticks, and Sticks ticks "Sticks may cut necks between unbonded groups".  A greyed-out field's value is not used.
 
@@ -240,6 +242,27 @@ METHOD  (the two-colour BR strand-split procedure, generalised to N parts)
    faces of the sticks' holes), that no blob was split and that every part's
    area on the whole's surface is unchanged.
 
+8. The rest by chain (--rest-by-chain, with --blobs).  The last part of a set
+   with blob parts is one colour, whichever chains its atoms belong to.  With
+   this it is divided between them: each chain that has atoms in it gets its
+   own part (rest -> restA, restB), in the file's order.  It is cut where
+   steps 2 and 3 would part the chains themselves: a second ChimeraX job makes,
+   on the same grid, the molmap C_k of every atom each of these chains has in
+   the print, its blobs' atoms included, and from them the peeling fields of
+   step 2, chain k against the later ones, at the level the blob run chose.
+   Then, as in step 3,
+        R0 = the last part, sticks and all
+        P_k = R_(k-1) & F_k ,   R_k = R_(k-1) - F_k ,   the last chain: what is left
+   so the new parts fill the old one exactly.  Whole chains, not their
+   last-part atoms alone, set the boundary: a chain's density leads around its
+   own blobs too, so nothing beside a blob goes to another chain, and the
+   boundary is the one a split by chains has.  K is K0 = 16 * (res/4) *
+   (0.5/grid), or --k; where K0's fields are not clean, the K scan's other
+   values are tried, nearest first.  It is done last: the level scan, the
+   blobs, the sticks, the pads and the whole are those of the same set without
+   it, byte for byte.  A stick is cut to the chain whose density leads along
+   it, its own; the report counts them.
+
 Slicing (Bambu Studio): import all part STLs AT ONCE -> one object with one
 sub-model per part, already registered; give each part a filament; check
 "First layer filament sequence".  Models are laid flat by default
@@ -268,7 +291,7 @@ import tempfile
 import time
 from pathlib import Path
 
-__version__ = "1.11.1"
+__version__ = "1.12.0"
 TOOL_NAME = "Multicolor Split"
 
 try:
@@ -323,6 +346,7 @@ MIN_STICK_WALL = 0.55          # A: above the 0.525 A the pads keep from the las
 MAX_STICK_WALL = 2.0
 
 SLIVER_VOXELS = 4.0  # a boolean body under this many voxels (0.5 A^3 at grid 0.5) is a fragment
+FILM_VOLUME = 1e-6  # A^3: a shell of less is a film without volume that a boolean left on a surface
 TOL_REL = 1e-5      # sum / overlap / void tolerance as a fraction of the whole (0.001 %)
 PINCH_WARN = 20     # pinch edges per part worth a look: max(20, PINCH_WARN_REL * triangles)
 PINCH_WARN_REL = 2e-4
@@ -988,7 +1012,7 @@ CHIMERAX_JOB = r'''
 # Builds the whole map T and the per-part maps on one grid, forms the
 # ownership fields (masked to the inside of the whole at each level), and
 # exports every requested contour as STL at voxel step 1, de-dusted.
-import json, math, os, traceback
+import json, math, os, traceback, zlib
 import numpy as np
 from chimerax.core.commands import run
 from chimerax.map import Volume, volume_from_grid_data
@@ -1184,6 +1208,18 @@ def select_job(P, man):
                    chain=[keys[i].split(":", 1)[0] for i in part_idx]))
     if bonds is not None:
         man["selection"]["bonds"] = bonds
+    if P.get("rest_by_chain"):              # --rest-by-chain: the last part's chains, in file order, each
+        last = len(sels) - 1                # with every atom it has in the print, in whichever part
+        cids = np.array([str(c).strip() for c in atoms.residues.chain_ids])
+        in_last = cids[owner == last]
+        chains = list(dict.fromkeys(in_last.tolist()))
+        groups = []
+        for c in chains:
+            idx = np.nonzero((owner >= 0) & (cids == c))[0]
+            groups.append(dict(chain=c, n_last=int((in_last == c).sum()), indices=idx.tolist(),
+                               fingerprint=fingerprint(keys, idx)))
+        man["selection"]["last_chains"] = dict(
+            groups=groups, others=np.nonzero((owner >= 0) & ~np.isin(cids, chains))[0].tolist())
     say("parts selected: " + ", ".join("P%d %d atoms" % (k + 1, o["n_atoms"])
                                        for k, o in enumerate(out)))
 
@@ -1205,6 +1241,8 @@ def job(P, man):
 
     parts = P["parts"]
     part_atoms = P.get("part_atoms")            # selection mode: each part's atoms, by index
+    others = list(P.get("others") or [])        # in the whole's map but in none of these parts (the chains
+    #                                             the last part does not have, --rest-by-chain)
     if part_atoms is not None:
         atoms = s0.atoms
         keys = atom_keys(atoms)
@@ -1219,11 +1257,11 @@ def job(P, man):
             return len(part_atoms[k])
 
         run(session, "select clear", log=False)
-        union = sorted({i for idx in part_atoms for i in idx})
+        union = sorted({i for idx in part_atoms for i in idx} | set(others))
         atoms[np.asarray(union, dtype=np.int64)].selected = True
         n_all = len(union)
     else:
-        allch = [c for p in parts for c in p]
+        allch = [c for p in parts for c in p] + others
         n_all = select(allch)
     if n_all == 0:
         raise UserError("the selected chains contain no atoms")
@@ -1234,6 +1272,7 @@ def job(P, man):
                        origin=[float(x) for x in T.data.origin],
                        step=[float(x) for x in T.data.step])
     man["T_max"] = float(Ta.max())
+    man["whole_crc"] = "%08x" % (zlib.crc32(Ta.tobytes()) & 0xffffffff)
     say("whole map: %d atoms, grid %s at %.3g A" % (n_all, "x".join(map(str, T.data.size)), P["grid"]))
 
     M, natoms = [], []
@@ -1408,6 +1447,8 @@ def job(P, man):
     # own field-built solid), H_k = part k against LATER parts (peeling, k>=2)
     specs = [("S%d" % (i + 1), i, [j for j in range(N) if j != i]) for i in range(N)]
     specs += [("H%d" % (k + 1), k, list(range(k + 1, N))) for k in range(1, N - 1)]
+    if P.get("peel_only"):                      # --rest-by-chain: only the fields the peeling uses
+        specs = [x for x in specs if x[0] == "S1" or x[0][0] == "H"]
     for K in ([] if P.get("blobs") else P["ks"]):
         kk = "%.12g" % K
         files["fields"][kk] = {}
@@ -1803,7 +1844,7 @@ FINISH_KEYS = ("bodies", "cavities", "slivers", "sliver_volume", "received", "re
                "dropped_volume")
 
 
-def finish_parts(raw, sliver, keep_own=False):
+def finish_parts(raw, sliver, keep_own=False, own_last=False):
     """Clean the peeled parts.  Bodies below `sliver` (SLIVER_VOXELS voxels,
     0.5 A^3 at gridSpacing 0.5) are boolean fragments (they form where three parts meet):
     each positive fragment goes to the neighbouring part it shares the most
@@ -1816,7 +1857,10 @@ def finish_parts(raw, sliver, keep_own=False):
     parts' surfaces: a
     fragment that touches its own part goes back to it, and one of no real
     volume (under 1e-5 A^3, a film along a face) that does not is dropped
-    rather than handed to another part."""
+    rather than handed to another part.
+    own_last: a fragment that touches no other part goes back to its own, if
+    it touches that, instead of being dropped (divide_last, whose parts do not
+    include the blobs)."""
     parts, infos, loose = [], [], []
     for idx, P in enumerate(raw):
         info = dict(bodies=0, cavities=0, slivers=0, sliver_volume=0.0,
@@ -1845,6 +1889,13 @@ def finish_parts(raw, sliver, keep_own=False):
             contact = (ab + Pj.surface_area() - U.surface_area()) / 2.0
             if contact > 1e-9:
                 cands.append((contact, j, U))
+        if not cands and own_last and not parts[own].is_empty():
+            U = parts[own] + b
+            if (ab + parts[own].surface_area() - U.surface_area()) / 2.0 > 1e-9:
+                parts[own] = U
+                infos[own]["slivers"] -= 1             # it stayed: not handed on
+                infos[own]["sliver_volume"] -= v
+                continue
         if not cands:
             infos[own]["dropped_volume"] += v
             continue
@@ -1907,10 +1958,27 @@ def area_on_surface(V, F, ref, tol=1e-4):
 
 
 # ============================================================== construction
-def blob_names(N):
-    """'P1 is its own molmap surface, and P2 is' / 'P1-P3 are each ... P4 is'."""
-    return ("P1 is its own molmap surface, and P2 is" if N == 2 else
-            f"P1-P{N - 1} are each their own molmap surface, and P{N} is")
+def blob_names(N, n_last=1):
+    """'P1 is its own molmap surface, and P2 is' / 'P1-P3 are each ... P4 is';
+    n_last: the parts the last one was divided into ('... P4-P5 are')."""
+    return (("P1 is its own molmap surface" if N == 2 else
+             f"P1-P{N - 1} are each their own molmap surface")
+            + (f", and P{N} is" if n_last == 1 else f", and {last_names(N, n_last)} are"))
+
+
+def last_names(N, n_last=1):
+    """What the texts call the last part: P3, or P3-P4 once it is divided
+    between two chains (--rest-by-chain)."""
+    return f"P{N}" if n_last == 1 else f"P{N}-P{N + n_last - 1}"
+
+
+def filament_note(n_parts, pads):
+    """The note on more filaments than one AMS holds, as a list (empty when they fit)."""
+    n_fil = n_parts + (1 if pads else 0)
+    if n_fil <= AMS_SLOTS:
+        return []
+    return [f"{n_parts} parts" + (" and the pads (if any are written)" if pads else "") +
+            f" need {'up to ' if pads else ''}{n_fil} filaments -- more than one {AMS_SLOTS}-slot AMS"]
 
 
 def field_key(K):
@@ -3111,6 +3179,94 @@ def make_sticks(parts, ref, bonds, n_blobs, diameter, ball, wall, sliver, log=No
     return new_parts, infos, info
 
 
+# ------------------------------------------------- the last part divided between its chains
+def chain_part_labels(label, chains):
+    """File-name labels for the last part's chains: rest -> restA, restB; a
+    label of several words keeps them apart (A_or_B -> A_or_B_A)."""
+    return [safe_tag(f"{label}{'_' if '_' in label else ''}{c or '_blank'}") for c in chains]
+
+
+def chain_fields(exe, base, job, L, ks, work):
+    """The solids that part the last part's chains (--rest-by-chain) at level
+    L: the ownership fields a split by these chains peels with, chain k
+    against the later ones, made by the same ChimeraX job on the same map.
+    job: the chains as parts, with all their atoms in the print, and the
+    print's other atoms ("others"), which count in the map only.  The first K
+    of ks whose fields are all closed 2-manifolds is taken.  Returns (solids,
+    K, the job's manifest)."""
+    n, why = len(job["parts"]), []
+    for i, K in enumerate(ks, 1):
+        man = run_chimerax(exe, dict(base, levels=[L], ks=[K], blobs=False, export_ref=False, peel_only=True, **job),
+                           work, "chains" if i == 1 else f"chains_{i}")
+        files = man["files"]["fields"][field_key(K)][f"{L:.6f}"]
+        solids, bad = [], []
+        for lab in ["S1"] + [f"H{k}" for k in range(2, n)]:
+            V, F, nd = read_stl(files[lab])
+            s = mesh_stats(V, F, nd)
+            M = to_manifold_or_none(V, F) if s["clean"] and s["faces"] else None
+            if M is None:
+                bad.append(f"{lab}: {fmt_mesh(s)}")
+            solids.append(M)
+        if not bad:
+            return solids, K, man
+        why.append(f"K {K:g} ({', '.join(bad)})")
+        log(f"    K = {K:g} gives no clean boundary between the chains ({', '.join(bad)})"
+            + ("; trying the next" if i < len(ks) else ""))
+    raise SplitError("--rest-by-chain found no clean boundary between the chains at this contour level: "
+                     + "; ".join(why) + ".  Try another --k or another --level")
+
+
+def divide_last(last, fields, sliver):
+    """The last part cut into one part per chain.  fields: the chains' solids
+    from chain_fields, one for each chain but the last.  Each part is what is
+    left of the last part inside its solid and the last chain gets the
+    remainder, as peel() does for the whole, so the parts fill the last part
+    exactly and the blobs are not touched.  The cut's fragments go to the
+    neighbouring chain's part, or stay with their own when they touch no other
+    (finish_parts); shells without volume, which a boolean can leave lying on
+    a surface, are dropped.  Returns (parts, finish infos)."""
+    # as_original() keeps the shape and drops what the solid remembers of the booleans behind it: with
+    # the sticks' history every union with a fragment took seconds (109 s for 48 of them, 6 s without it)
+    raw = [P.as_original() for P in peel(last, fields)]
+    parts, infos = finish_parts(raw, sliver, own_last=True)
+    out = []
+    for P, info in zip(parts, infos):
+        bodies = P.decompose()
+        keep = [b for b in bodies if abs(b.volume()) > FILM_VOLUME]
+        info["films"] = len(bodies) - len(keep)
+        out.append(concat_manifolds(keep) if keep else P)
+    return out, infos
+
+
+def points_in(M, points, expected):
+    """Which points lie inside M.  The quick ray test can miss a point, so
+    every answer that is not the expected one is settled by winding number."""
+    points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    if not len(points) or M.is_empty():
+        return np.zeros(len(points), bool)
+    hit = np.asarray(contains_once(trimesh.Trimesh(*arrays(M), process=False), points), dtype=bool)
+    doubt = np.nonzero(hit != np.asarray(expected, dtype=bool))[0]
+    if len(doubt):
+        hit[doubt] = winding_numbers(M, points[doubt]) > 0.5
+    return hit
+
+
+def sticks_by_chain(parts, chains, bonds, records):
+    """(sticks that lie in their own chain's part, sticks made), per chain:
+    a stick belongs to the chain of the last part's atom of its bond, and is
+    looked for 0.2 A before its end at the blob's atom."""
+    made = np.array([r["status"] != "skipped" for r in records], dtype=bool)
+    chain = np.array([str(x).split(":", 1)[0] for x in bonds["rest_atom"]])
+    B = np.asarray(bonds["blob_xyz"], dtype=np.float64).reshape(-1, 3)
+    vec = B - np.asarray(bonds["rest_xyz"], dtype=np.float64).reshape(-1, 3)
+    tip = B - 0.2 * vec / np.maximum(np.linalg.norm(vec, axis=1), 1e-12)[:, None]
+    out = []
+    for M, c in zip(parts, chains):
+        mine = made & (chain == c)
+        out.append((int(points_in(M, tip[mine], np.ones(int(mine.sum()), bool)).sum()), int(mine.sum())))
+    return out
+
+
 def export_stl(V, F, path):
     trimesh.Trimesh(vertices=np.asarray(V, dtype=np.float64), faces=F,
                     process=False).export(str(path))
@@ -3453,10 +3609,18 @@ def pipeline(a):
     if sticks and selections is None:
         raise SplitError("--sticks follows the bonds between atom-selection parts: give the parts "
                          "with --part")
-    n_fil = N + (1 if pads else 0)
-    if n_fil > AMS_SLOTS:
-        notes.append(f"{N} parts" + (" and the pads (if any are written)" if pads else "") +
-                     f" need {'up to ' if pads else ''}{n_fil} filaments -- more than one {AMS_SLOTS}-slot AMS")
+    by_chain = bool(getattr(a, "rest_by_chain", False))
+    if by_chain and not getattr(a, "blobs", False):
+        raise SplitError("--rest-by-chain goes with --blobs: it divides the part around the blobs")
+    division = None                         # how the last part is divided between its chains
+    if by_chain and selections is None:
+        if len(parts[-1]) > 1:
+            division = dict(chains=list(parts[-1]), labels=[part_label([c]) for c in parts[-1]],
+                            job=dict(parts=[[c] for c in parts[-1]], others=[c for p in parts[:-1] for c in p]))
+        else:
+            notes.append(f"--rest-by-chain: the last part, P{N}, is one chain ({parts[-1][0]}): nothing to divide")
+    if not (by_chain and selections):       # (a selection's chains are known once ChimeraX has read it)
+        notes += filament_note(N - 1 + len(division["chains"]) if division else N, pads)
     tag = safe_tag(a.tag) if a.tag else default_tag(given, a.resolution)
     out = Path(a.out).expanduser().resolve() if a.out else Path.cwd() / tag
     try:                                    # a set made before 1.7.0 kept the PDB frame by default
@@ -3510,9 +3674,15 @@ def pipeline(a):
     if sticks and 0 < a.stick_ball <= a.stick_diameter:
         raise SplitError(f"--stick-ball {a.stick_ball:g} must be larger than --stick-diameter "
                          f"{a.stick_diameter:g}, or 0 for sticks without balls")
+    # the K of the boundary between the last part's chains: as given, or K0 and,
+    # where that gives no clean shapes, the K scan's other values, nearest first
+    k_rest = [float(a.k)] if a.k is not None else \
+        [round(k0 * f, 2) for f in sorted(K_SCAN_FACTORS, key=lambda f: (abs(f - 1.0), f))]
     if blobs:                               # blob parts are their own molmaps: no K
         k_mode, ks = "none", []
-        if a.k is not None or a.k_scan or k_list:
+        if by_chain and (a.k_scan or k_list):
+            notes.append("--k-scan and --k-list are not used with --blobs; --k sets the K of --rest-by-chain")
+        elif not by_chain and (a.k is not None or a.k_scan or k_list):
             notes.append("--k, --k-scan and --k-list are not used with --blobs: blob parts need no K")
     elif a.k is not None:
         k_mode, ks = "given", [float(a.k)]
@@ -3534,7 +3704,12 @@ def pipeline(a):
         notes.append(f"{n_m} separate molecule(s) of chain(s) {chs} ({n_at} heavy atoms) "
                      f"{'is' if n_m == 1 else 'are'} smaller than the dust size and will not print")
     dusted_chains = {c for chs, _ in (mol["removed"] if mol else []) for c in chs}
-    for i, (p, cl) in enumerate(zip(parts, clusters), 1):
+    shown_parts, shown_clusters = parts, clusters
+    if division:                            # each chain's own part, in the last part's place
+        shown_parts = parts[:-1] + division["job"]["parts"]
+        shown_clusters = analyse_molecules(info, shown_parts, res, dust)["clusters"]
+        division["clusters"] = shown_clusters[N - 1:]
+    for i, (p, cl) in enumerate(zip(shown_parts, shown_clusters), 1):
         if cl > 1:
             notes.append(f"P{i} ({'+'.join(p)}) has {cl} separate atom clusters (a chain break?) -- "
                          f"it may print as up to {cl} pieces")
@@ -3558,7 +3733,10 @@ def pipeline(a):
                     f"{c['residues']} res)" for c in info["chains"]))
     if selections is None:
         log(f"parts      " + "  ".join(f"P{i}={'+'.join(p)} ({pal[(i - 1) % len(pal)][0]})"
-                                     for i, p in enumerate(parts, 1)))
+                                     for i, p in enumerate(shown_parts, 1)))
+        if division:
+            log(f"           {last_names(N, len(division['chains']))}: the last part, {'+'.join(parts[-1])}, "
+                f"divided between its chains")
     else:
         log("parts      " + "  ".join(f"P{i}={s['label']} ({pal[(i - 1) % len(pal)][0]})"
                                      for i, s in enumerate(selections, 1)))
@@ -3597,7 +3775,8 @@ def pipeline(a):
                k_mode=k_mode, ks=ks, k0=k0, notes=notes, t_start=t_start, state=state,
                n_mol=n_mol, mol=mol, clusters=clusters, closest=closest, sliver=sliver,
                dusted_chains=dusted_chains, palette=palette, pal=pal,
-               selections=selections, chimera_exe=chimera_exe, blobs=blobs, sticks=sticks)
+               selections=selections, chimera_exe=chimera_exe, blobs=blobs, sticks=sticks,
+               pads=pads, by_chain=by_chain, division=division, k_rest=k_rest)
     try:
         return _pipeline(a, ctx)
     finally:
@@ -3636,7 +3815,8 @@ def resolve_selections(a, c):
         c["chimera_version"] = cman.get("chimera_version")
     man = run_chimerax(c["exe"], dict(c["base"], mode="select", selections=payload,
                                       overlap=getattr(a, "overlap", "first"),
-                                      **({"bonds": True} if c.get("sticks") else {})), work, "select")
+                                      **({"bonds": True} if c.get("sticks") else {}),
+                                      **({"rest_by_chain": True} if c.get("by_chain") else {})), work, "select")
     sel = man["selection"]
     if c.get("sticks"):
         c["bonds"] = sel.get("bonds") or dict(part=[], blob_atom=[], rest_atom=[], blob_xyz=[],
@@ -3673,7 +3853,32 @@ def resolve_selections(a, c):
     info = dict(chains=[dict(id=ids[k], atoms=int((owner == k).sum()), xyz=xyz[owner == k],
                              is_h=is_h[owner == k]) for k in range(len(sels))])
     mol = analyse_molecules(info, c["parts"], c["res"], c["dust"])
-    c.update(mol=mol, n_mol=mol["n"] if mol else None, clusters=mol["clusters"] if mol else [1] * len(sels),
+    division, shown = None, [(sels[k]["label"], cl) for k, cl in enumerate(mol["clusters"])] if mol else []
+    if c.get("by_chain"):                   # the last part's chains, now that its atoms are known
+        last, groups = len(sels) - 1, sel["last_chains"]["groups"]
+        chains = [g["chain"] for g in groups]
+        if len(chains) > 1:
+            chain_of = np.asarray(at["chain"])
+            cids = [f"C{j}" for j in range(1, len(chains) + 1)]
+            mol2 = analyse_molecules(dict(chains=info["chains"][:last] + [
+                dict(id=i, atoms=g["n_last"], xyz=xyz[(owner == last) & (chain_of == g["chain"])],
+                     is_h=is_h[(owner == last) & (chain_of == g["chain"])]) for i, g in zip(cids, groups)]),
+                c["parts"][:last] + [[i] for i in cids], c["res"], c["dust"])
+            division = dict(chains=chains, labels=chain_part_labels(sels[last]["label"], chains),
+                            n_atoms=[g["n_last"] for g in groups],
+                            clusters=mol2["clusters"][last:] if mol2 else [1] * len(chains),
+                            job=dict(parts=[[i] for i in cids], part_atoms=[g["indices"] for g in groups],
+                                     part_fingerprints=[g["fingerprint"] for g in groups],
+                                     others=sel["last_chains"]["others"]))
+            shown = shown[:last] + list(zip(division["labels"], division["clusters"]))
+            log(f"    P{last + 1} {sels[last]['label']} is divided between its chains: " + ", ".join(
+                f"P{last + j} {lab} ({n} atoms, {c['pal'][(last + j - 1) % len(c['pal'])][0]})"
+                for j, (lab, n) in enumerate(zip(division["labels"], division["n_atoms"]), 1)))
+        else:
+            notes.append(f"--rest-by-chain: the last part, P{last + 1} ({sels[last]['label']}), is all of one chain "
+                         f"({chains[0] or 'with a blank ID'}): nothing to divide")
+        notes += filament_note(last + max(1, len(chains)), c.get("pads"))
+    c.update(division=division, mol=mol, n_mol=mol["n"] if mol else None, clusters=mol["clusters"] if mol else [1] * len(sels),
              closest=mol["closest"] if mol else None,
              dusted_chains={x for chs, _ in (mol["removed"] if mol else []) for x in chs})
     gone = collections.OrderedDict()
@@ -3684,9 +3889,9 @@ def resolve_selections(a, c):
     for chs, (n_m, n_at) in gone.items():
         notes.append(f"{n_m} separate molecule(s) of part(s) {chs} ({n_at} heavy atoms) "
                      f"{'is' if n_m == 1 else 'are'} smaller than the dust size and will not print")
-    for k, cl in enumerate(c["clusters"], 1):
+    for k, (lab, cl) in enumerate(shown, 1):
         if cl > 1:
-            notes.append(f"P{k} ({sels[k - 1]['label']}) has {cl} separate atom clusters -- "
+            notes.append(f"P{k} ({lab}) has {cl} separate atom clusters -- "
                          f"it may print as up to {cl} pieces")
     if c["n_mol"]:
         log(f"molecules  {c['n_mol']} separate piece(s) expected (heavy atoms within "
@@ -3712,10 +3917,14 @@ def _pipeline(a, c):
     blobs = c.get("blobs")
     pads = bool(blobs) and bool(getattr(a, "pads", False))   # (checked in pipeline())
     sticks = bool(blobs) and bool(getattr(a, "sticks", False))
+    division = c.get("division") if blobs else None          # --rest-by-chain
+    n_last = len(division["chains"]) if division else 1
+    LAST = last_names(N, n_last)            # the last part in the texts: P3, or P3-P4 once divided
+    by_chain_ = ", divided between its chains" if division else ""
     if blobs:
         K = None
-        log(f"\n[1] blob parts: {blob_names(N)} the whole minus "
-            f"{'it' if N == 2 else 'them'} -- no K" + (f"; a skin of P{N} estimated thinner than "
+        log(f"\n[1] blob parts: {blob_names(N, n_last)} the whole minus "
+            f"{'it' if N == 2 else 'them'}{by_chain_} -- no K" + (f"; a skin of {LAST} estimated thinner than "
                                                         f"{a.blob_skin:g} A over a blob goes to the "
                                                         f"blob where its density exceeds the other "
                                                         f"atoms' together" if a.blob_skin > 0 else ""))
@@ -3888,6 +4097,43 @@ def _pipeline(a, c):
                 old[key] += new_[key]
     sels = c.get("selections")
     plabels = [x["label"] for x in sels] if sels else [part_label(p) for p in parts]
+    expected = [x["expected_bodies"] for x in best["parts"]]      # the pieces each part may have
+    vc = vox.get(f"{L:.6f}")
+    vox_share = [v / sum(vc) for v in vc] if vc and sum(vc) else [None] * N   # where each part's density leads
+    n_blobs, div_info, sticks_cut_blobs = N - 1, None, parts_plain is not None and parts_plain is not parts_m
+    if division:
+        # the last part, sticks and all, cut where a split by chains would part them: an add-on after
+        # everything else, so the blobs, the pads and the whole are those of the same set without it
+        t_div = time.time()
+        log(f"    rest by chain: P{N} {plabels[-1]} is cut into " + ", ".join(
+            f"P{n_blobs + j} {lab}" for j, lab in enumerate(division["labels"], 1)))
+        fields_, k_div, dman = chain_fields(exe, base, division["job"], L, c["k_rest"], work)
+        undivided = parts_m[-1]
+        if parts_plain is None:
+            parts_plain = parts_m
+        cut, cinfos = divide_last(undivided, fields_, sliver)
+        parts_m, pinfo = parts_m[:-1] + cut, pinfo[:-1] + cinfos
+        N = len(parts_m)
+        plabels = plabels[:-1] + division["labels"]
+        expected = expected[:-1] + division["clusters"]
+        vox_share = vox_share[:n_blobs] + [None] * n_last
+        div_info = dict(chains=division["chains"], labels=division["labels"], k=k_div,
+                        n_atoms=division.get("n_atoms") or dman["n_atoms_parts"], clusters=division["clusters"],
+                        volumes=[P.volume() for P in cut], undivided_volume=undivided.volume(),
+                        boundary_area=(sum(P.surface_area() for P in cut) -
+                                       mf.Manifold.batch_boolean(cut, mf.OpType.Add).surface_area()) / 2.0,
+                        fragments=sum(x["slivers"] for x in cinfos),
+                        fragment_volume=sum(x["sliver_volume"] for x in cinfos),
+                        dropped_volume=sum(x["dropped_volume"] for x in cinfos),
+                        films=sum(x["films"] for x in cinfos),
+                        same_map=dman.get("whole_crc") == man.get("whole_crc"),
+                        sticks=sticks_by_chain(cut, division["chains"], c["bonds"], stick_info["records"])
+                        if sticks and stick_info["made"] else None)
+        div_info["seconds"] = time.time() - t_div
+        log("    rest by chain: " + ", ".join(f"{lab} {v:,.1f} A^3" for lab, v in
+                                             zip(division["labels"], div_info["volumes"]))
+            + f"; K {k_div:g}, {div_info['fragments']} fragment(s) to the neighbouring part, in "
+              f"{div_info['seconds']:.0f} s")
     labels = [f"P{i}_{lab}" for i, lab in enumerate(plabels, 1)]
     colors = [pal[i % len(pal)][1] for i in range(N)]
     A = placement(refV, a.lay_flat, float(a.scale))
@@ -3938,15 +4184,16 @@ def _pipeline(a, c):
             f"flat-bottomed, at least {a.pad_thickness:g} A thick, at least {PAD_GAP:g} A from the other parts and blobs")
         pad_src = ex_meshes
         if parts_plain is not None and parts_plain is not parts_m:
-            # the sticks are an add-on inside the blobs: the pads are those of the
-            # same set without sticks, made on its parts exported the same way
+            # the sticks are an add-on inside the blobs, and dividing the last part one
+            # inside it: the pads are those of the same set without either, made on its
+            # parts exported the same way
             pad_src = []
             for V, F in (arrays(P) for P in parts_plain):
                 Vt = apply(A, V)
                 if not getattr(a, "keep_pinch_edges", False):
                     Vt = unpinch(Vt, F)[0]
                 pad_src.append(weld(Vt, F)[:2])
-        pV, pF, pad_info = make_pads(pad_src, (Wx, WFx), N - 1, a.support_angle,
+        pV, pF, pad_info = make_pads(pad_src, (Wx, WFx), n_blobs, a.support_angle,
                                      a.pad_thickness * a.scale, PAD_GAP * a.scale, float(Wx[:, 2].min()),
                                      2 * LAYER_H, PAD_MIN_AREA, layer=LAYER_H, unit=float(a.scale), log=log)
         if len(pF):
@@ -3959,19 +4206,27 @@ def _pipeline(a, c):
             pad_mesh = (pVx, pFx)
             pad_stats = mesh_stats(*read_stl(stage / pads_name))
             if pad_src is not ex_meshes:        # and against the last part as written, with its sticks
-                Mp, Mr = to_manifold_or_none(*pad_mesh), to_manifold_or_none(*ex_meshes[N - 1])
+                Mp = to_manifold_or_none(*pad_mesh)
                 # should manifold3d reject a file as written (pinch edges, say),
                 # measure the meshes as made, before welding
                 if Mp is None:
                     Mp = to_manifold_or_none(pV0, pF)
-                if Mr is None:
-                    Mr = parts_m[N - 1].transform(A[:3, :])
-                    Mr = Mr if Mr.status() == mf.Error.NoError else None
-                if Mp is not None and Mr is not None:
-                    pad_gap_sticks = float(Mp.min_gap(Mr, 2 * PAD_GAP * a.scale))
-                else:
-                    pad_gap_unmeasured = True
-                    log(f"    pads: their gap to P{N} with its sticks could not be measured (no manifold)")
+                for i in range(n_blobs, N):     # (one part, or one for each chain)
+                    if empty[i]:
+                        continue
+                    Mr = to_manifold_or_none(*ex_meshes[i])
+                    if Mr is None:
+                        Mr = parts_m[i].transform(A[:3, :])
+                        Mr = Mr if Mr.status() == mf.Error.NoError else None
+                    if Mp is not None and Mr is not None:
+                        gap_ = float(Mp.min_gap(Mr, 2 * PAD_GAP * a.scale))
+                        pad_gap_sticks = gap_ if pad_gap_sticks is None else min(pad_gap_sticks, gap_)
+                    else:
+                        pad_gap_unmeasured = True
+                if pad_gap_unmeasured:
+                    pad_gap_sticks = None
+                    log(f"    pads: their gap to {LAST} {'with its sticks ' if sticks_cut_blobs else ''}could not be "
+                        f"measured (no manifold)")
 
     # re-read what was written: the files, not the objects, are what gets printed
     reread = [mesh_stats(*read_stl(stage / nm)) if not e else mesh_stats(np.zeros((0, 3)), np.zeros((0, 3), int))
@@ -3999,7 +4254,6 @@ def _pipeline(a, c):
     iface_total = sum(iface) / 2.0
     gap_t = gap_vol / iface_total if (S is not None and iface_total > 1.0) else 0.0
 
-    vc = vox.get(f"{L:.6f}")
     union = mf.Manifold.batch_boolean(parts_m, mf.OpType.Add)
     void = max(0.0, (ref - union).volume())
     # an empty boolean can report -0.0 / -1e-13: clamp numerical zeros
@@ -4043,9 +4297,8 @@ def _pipeline(a, c):
           f"max {max(overlaps.values(), default=0):.4f} A^3")
     check("no void between parts", void <= TOL_REL * Vw, f"{void:.4f} A^3")
     for i, (P, rr) in enumerate(zip(parts_m, reread), 1):
-        bi = best["parts"][i - 1]
         fi = pinfo[i - 1]
-        exp = bi["expected_bodies"]
+        exp = expected[i - 1]
         if empty[i - 1]:
             check(f"P{i} is not empty", False, f"volume {pvol[i - 1]:.3g} A^3 -- no STL written")
             continue
@@ -4081,6 +4334,10 @@ def _pipeline(a, c):
                                                   if reread_whole["cavities"] else "")
           + f", {reread_whole['pinch_edges']} NM edges, {ref_deg + wd} zero-area triangle(s) dropped")
     sc3 = float(a.scale) ** 3
+    # what the pads were made on, and what they were measured against again, in the texts
+    pads_made_on = "without sticks" if not division else \
+        "before the last one was divided" + (", without sticks" if sticks_cut_blobs else "")
+    with_sticks = "" if not sticks_cut_blobs else " with its sticks" if not division else " with their sticks"
     if pads and pad_mesh is None:
         need = sum(r["bodies_support"] for r in pad_info["parts"])
         if need:
@@ -4097,10 +4354,10 @@ def _pipeline(a, c):
               and (pad_gap_sticks is None or pad_gap_sticks >= PAD_GAP * a.scale * (1 - 1e-6)),
               ("at least " if pad_info["min_gap_is_bound"] else "")
               + f"{pad_info['min_gap'] / a.scale:.3f} A to another part or another blob"
-              + (f" (made on the parts without sticks); " + (
+              + (f" (made on the parts {pads_made_on}); " + (
                   "at least " if pad_gap_sticks >= 2 * PAD_GAP * a.scale * (1 - 1e-9) else "")
-                 + f"{pad_gap_sticks / a.scale:.3f} A to P{N} with its sticks" if pad_gap_sticks is not None else
-                 f" (made on the parts without sticks); not measured to P{N} with its sticks"
+                 + f"{pad_gap_sticks / a.scale:.3f} A to {LAST}{with_sticks}" if pad_gap_sticks is not None else
+                 f" (made on the parts {pads_made_on}); not measured to {LAST}{with_sticks}"
                  if pad_gap_unmeasured else ""))
         check("pads lie outside the model",
               pad_info["overlap_whole"] / sc3 <= TOL_REL * Vw and pad_info["overlap_blob"] / sc3 <= TOL_REL * Vw,
@@ -4117,7 +4374,7 @@ def _pipeline(a, c):
     if sticks:
         si = stick_info
         if not si["bonds"]:
-            check("sticks", False, f"no bond joins a blob part to P{N}: no sticks made", soft=True)
+            check("sticks", False, f"no bond joins a blob part to {LAST}: no sticks made", soft=True)
         else:
             check("sticks made", si["made"] > 0,
                   f"{si['made']} of {si['bonds']} bond(s), {si['with_ball']} with a ball"
@@ -4146,12 +4403,26 @@ def _pipeline(a, c):
             check("sticks leave the surface as it was",
                   all(abs(x - y) <= 1e-6 * max(1.0, y) for x, y in zip(shown_after, shown_before)),
                   "area on the whole's surface " + ", ".join(
-                      f"P{i} {y:,.1f} -> {x:,.1f} A^2" for i, (x, y) in enumerate(zip(shown_after, shown_before), 1)))
+                      f"{f'P{i}' if i <= n_blobs else LAST} {y:,.1f} -> {x:,.1f} A^2"
+                      for i, (x, y) in enumerate(zip(shown_after, shown_before), 1)))
             d_mm = a.stick_diameter * a.scale
             if d_mm < 0.4 - 1e-9:
                 check("sticks are a line across", False,
                       f"{d_mm:.2f} mm at this --scale is narrower than a 0.4 mm line: the slicer may "
                       f"leave them out", soft=True)
+    if division:
+        err_ = sum(div_info["volumes"]) - div_info["undivided_volume"]
+        check(f"{LAST} fill the last part", abs(err_) <= TOL_REL * Vw and
+              div_info["dropped_volume"] <= TOL_REL * Vw,
+              f"{err_:+.4f} A^3 of its {div_info['undivided_volume']:,.1f} A^3")
+        if div_info["sticks"]:
+            check("sticks are their own chain's", all(x == y for x, y in div_info["sticks"]),
+                  ", ".join(f"{x} of {y} in P{n_blobs + j}" for j, (x, y) in enumerate(div_info["sticks"], 1)),
+                  soft=True)
+        if not div_info["same_map"]:
+            check("the chains' boundary is from the same map", False,
+                  "the map made for it differs from the whole's -- was the structure file changed during "
+                  "the run?", soft=True)
     if len(pieces) > 1:
         check("the whole is one piece", False,
               f"{len(pieces)} separate pieces: they print as {len(pieces)} loose (or "
@@ -4161,7 +4432,7 @@ def _pipeline(a, c):
               f"{n_mol} separate molecule(s) but the whole is {len(pieces)} piece(s) at this level "
               f"-- " + ("molecules are joined by the molmap" if len(pieces) < n_mol
                         else "a molecule is split by the contour"), soft=True)
-    if vc and sum(vc) and not blobs:
+    if vc and sum(vc) and not blobs:        # (never divided: --rest-by-chain needs blob parts)
         for i in range(N):
             share, dens = 100 * pvol[i] / Vw, 100 * vc[i] / sum(vc)
             # (a part that owns molecules dust removes cannot be compared: its
@@ -4197,6 +4468,7 @@ def _pipeline(a, c):
     repro = self_command() + [str(c["given"])] + how + \
             [f"--resolution={res:.12g}", f"--grid={grid:.12g}"] + \
             (["--blobs", f"--blob-skin={a.blob_skin:.12g}"] if blobs else [f"--k={K:.12g}"]) + \
+            (["--rest-by-chain", f"--k={div_info['k']:.12g}"] if division else []) + \
             [f"--level={L:.12g}", f"--dust={dust:.12g}", f"--out={out}", f"--tag={tag}",
              f"--chimerax={exe}"]
     if a.scale != 1.0:
@@ -4230,17 +4502,27 @@ def _pipeline(a, c):
            + ("; atoms two parts select go to the earlier part"
               if getattr(a, "overlap", "first") == "first" else "; shared atoms refused"))
         for i, x in enumerate(sels, 1):
-            P_(f"            P{i} = {x['label']}" + (f": {x['spec']}" if x["spec"] != x["label"] else "")
+            whole_ = i <= n_blobs or not division       # (the last part's chains follow, one line each)
+            P_((f"            P{i} = {x['label']}" if whole_ else f"            {LAST} = {x['label']}")
+               + (f": {x['spec']}" if x["spec"] != x["label"] else "")
                + f"   ({man['n_atoms_parts'][i - 1]} atoms, "
-               f"{pal[(i - 1) % len(pal)][0]})" +
+               + (f"{pal[(i - 1) % len(pal)][0]})" if whole_ else "divided between its chains)") +
                (f"; {x['n_selected'] - x['n_atoms']} of its {x['n_selected']} selected atoms kept "
                 f"by an earlier part" if x.get("lost") else ""))
     else:
-        P_(f"parts       " + "   ".join(f"P{i} = {'+'.join(p)} ({man['n_atoms_parts'][i - 1]} atoms, "
+        P_(f"parts       " + "   ".join(f"P{i} = {'+'.join(p)} ({n_} atoms, "
                                         f"{pal[(i - 1) % len(pal)][0]})"
-                                        for i, p in enumerate(parts, 1)))
+                                        for i, (p, n_) in enumerate(
+                                            zip(parts, man["n_atoms_parts"]) if not division else
+                                            list(zip(parts[:n_blobs], man["n_atoms_parts"])) +
+                                            [([x_], n_) for x_, n_ in zip(div_info["chains"], div_info["n_atoms"])], 1)))
+    if division and sels:
+        for j, (ch_, lab, n_) in enumerate(zip(div_info["chains"], div_info["labels"], div_info["n_atoms"]), 1):
+            P_(f"                 P{n_blobs + j} = {lab}: chain {ch_ or '(blank)'}'s atoms of it   ({n_} atoms, "
+               f"{pal[(n_blobs + j - 1) % len(pal)][0]})")
     if blobs:
-        P_(f"            blob parts: {blob_names(N)} the whole minus {'it' if N == 2 else 'them'}; "
+        P_(f"            blob parts: {blob_names(n_blobs + 1, n_last)} the whole minus "
+           f"{'it' if n_blobs == 1 else 'them'}{by_chain_}; "
            f"a blob is its atoms' density alone at the contour level, clipped to the whole and "
            f"to the blobs before it")
     else:
@@ -4249,7 +4531,7 @@ def _pipeline(a, c):
     if n_mol:
         P_(f"molecules   {n_mol} (heavy atoms within {CONTACT_CUTOFF:g} A form one)"
            + (f"; closest approach between separate molecules {closest:.2f} A" if closest else "")
-           + (f"; atom clusters per part {'/'.join(map(str, clusters))}" if max(clusters) > 1 else ""))
+           + (f"; atom clusters per part {'/'.join(map(str, expected))}" if max(expected) > 1 else ""))
     for n_ in notes:
         P_(f"note        {n_}")
     P_("")
@@ -4258,18 +4540,21 @@ def _pipeline(a, c):
     P_(f"  gridSpacing         {grid:g} A      (grid {' x '.join(map(str, man['grid']['size']))}; "
        f"surfaces at voxel step {steps} = every grid point, verified)")
     if blobs:
-        P_("  blob parts          no K; " + (f"a skin of P{N} estimated thinner than {a.blob_skin:g} A "
+        P_("  blob parts          no K; " + (f"a skin of {LAST} estimated thinner than {a.blob_skin:g} A "
                                              f"over a blob goes to the blob where its density "
                                              f"exceeds the other atoms' together" if a.blob_skin > 0 else
                                              "blob skin 0: each blob is exactly its own molmap "
                                              "surface"))
+        if division:
+            P_(f"  rest by chain       the last part divided between its chains {', '.join(x or '(blank)' for x in div_info['chains'])}, "
+               f"where a split by chains would part them: K {div_info['k']:g}")
         if pads:
             P_(f"  pads                under blob faces sloping less than {min(a.support_angle + 1, 89):g} deg "
                f"from horizontal over 1 A (support threshold {a.support_angle:g}, +1 as Bambu Studio), "
                f"flat-bottomed, at least {a.pad_thickness:g} A thick, at least {PAD_GAP:g} A from the other "
                f"parts and blobs")
         if sticks:
-            P_(f"  sticks              {a.stick_diameter:g} A across, along every bond from a blob atom to a P{N} "
+            P_(f"  sticks              {a.stick_diameter:g} A across, along every bond from a blob atom to a {LAST} "
                f"atom, from where its line leaves the blob to the atom"
                + (f", capped there with a ball {a.stick_ball:g} A across" if a.stick_ball > 0 else "")
                + f"; at least {a.stick_wall:g} A of blob between them and the blob-coloured surface"
@@ -4306,17 +4591,17 @@ def _pipeline(a, c):
     P_("LEVEL SCAN  (" + ("B_i = part i's blob, its own molmap" if blobs else
                           "S_i = part i's own field-built solid, H_k = peeling field")
        + "; cells: ok / Nopen / NNM = non-manifold edges / Npc = unexpected number of pieces)")
-    P_(scan_table(records, N, n_whole, blobs=bool(blobs)))
+    P_(scan_table(records, n_blobs + 1, n_whole, blobs=bool(blobs)))      # (the parts before any division)
     P_("")
     P_(f"VALIDATION at level {L:.6g}, " + ("blob parts" if blobs else f"K {K:g}")
        + "   (volumes in A^3 = mm^3 at 1:1)")
     P_(f"  whole molmap            {Vw:12,.1f}" + (f"   ({len(pieces)} separate pieces)"
                                                     if len(pieces) > 1 else ""))
     for i, (P, lab) in enumerate(zip(parts_m, labels), 1):
-        share = pvol[i - 1] / Vw
-        exp = (vc[i - 1] / sum(vc)) if vc else float("nan")
-        P_(f"  {lab:24s}{pvol[i - 1]:12,.1f}   {100 * share:5.2f} %  (density-dominant voxel "
-           f"share before dust {100 * exp:5.2f} %)   triangles {P.num_tri():,}"
+        share, exp = pvol[i - 1] / Vw, vox_share[i - 1]
+        P_(f"  {lab:24s}{pvol[i - 1]:12,.1f}   {100 * share:5.2f} %"
+           + (f"  (density-dominant voxel share before dust {100 * exp:5.2f} %)" if exp is not None else "")
+           + f"   triangles {P.num_tri():,}"
            + (f"   on piece(s) {','.join(map(str, part_pieces[i - 1]))}" if len(pieces) > 1 else ""))
     P_(f"  sum of parts vs whole   {pct(sum_err)}")
     for kx, v in overlaps.items():
@@ -4335,10 +4620,10 @@ def _pipeline(a, c):
             P_("  on the whole's surface  " + "   ".join(f"P{i} {x:,.1f} A^2" for i, x in
                                                         enumerate(shown, 1)))
             if a.blob_skin == 0:
-                P_(f"  (skin 0: where P{N}'s film is thinner than 0.0001 A both its faces count, and so "
+                P_(f"  (skin 0: where {LAST}'s film is thinner than 0.0001 A both its faces count, and so "
                    f"does the blob under it, so these can add up to more than the whole's surface)")
-            P_(f"  -> each blob's face inside the model is its own molmap surface; P{N} fills "
-               f"around it")
+            P_(f"  -> each blob's face inside the model is its own molmap surface; {LAST} "
+               f"{'fill' if division else 'fills'} around it")
         elif S is None:
             P_("  field-built statistics  n/a (a part's own field solid is not a valid manifold)")
         else:
@@ -4348,12 +4633,29 @@ def _pipeline(a, c):
             P_(f"  -> the complement fills it; the colour boundaries sit on average ~{gap_t / 2:.2f} A "
                f"(estimate; typically 0.1-0.2 A = {gap_t / 2 * a.scale:.2f} mm printed) off the "
                f"mid-surface, into the earlier part")
+    if division:
+        P_("")
+        P_(f"REST BY CHAIN  ({LAST}: the last part, {(sels[n_blobs]['label'] if sels else '+'.join(parts[n_blobs]))}, "
+           f"divided between its chains)")
+        P_(f"  rule                    cut where a split by chains (--parts {' '.join(x or '(blank)' for x in div_info['chains'])}) "
+           f"would part them, by the density of each whole chain, K {div_info['k']:g}: each boundary's field-built "
+           f"face belongs to the earlier chain, and the other is its exact complement")
+        for j, (ch_, lab) in enumerate(zip(div_info["chains"], div_info["labels"]), 1):
+            P_(f"  {f'P{n_blobs + j}_{lab}':23s} chain {ch_ or '(blank)'}: {div_info['volumes'][j - 1]:,.1f} of "
+               f"{div_info['undivided_volume']:,.1f} A^3")
+        P_(f"  boundary                {div_info['boundary_area']:,.1f} A^2 between them"
+           + (f"; {div_info['fragments']} fragment(s) of the cut, {div_info['fragment_volume']:.2g} A^3 in all, "
+              f"went to the neighbouring part" if div_info["fragments"] else ""))
+        P_(f"  -> the blobs, {'the pads, ' if pads else ''}the whole and the model's outside are those of the same set "
+           f"without it"
+           + ("; each stick is in its own chain's part" if div_info["sticks"] and
+              all(x == y for x, y in div_info["sticks"]) else ""))
     if sticks:
         si = stick_info
         P_("")
-        P_(f"STICKS  (pegs of P{N} pushed into the blobs along the bonds between them)")
-        P_(f"  rule                    along each bond from a blob atom to a P{N} atom, from where the bond's "
-           f"line, followed back past the P{N} atom, leaves the blob, to the blob's atom: a stick "
+        P_(f"STICKS  (pegs of {LAST} pushed into the blobs along the bonds between them)")
+        P_(f"  rule                    along each bond from a blob atom to a {LAST} atom, from where the bond's "
+           f"line, followed back past the {LAST} atom, leaves the blob, to the blob's atom: a stick "
            f"{a.stick_diameter:g} A across"
            + (f", capped on the atom with a ball {a.stick_ball:g} A across" if a.stick_ball > 0 else "")
            + f"; at least {a.stick_wall:g} A of blob between them and the blob-coloured surface (else the stick "
@@ -4365,7 +4667,7 @@ def _pipeline(a, c):
         P_(f"  bonds                   {si['bonds']}" + (": " + ", ".join(
             f"{n_} {pair}" for pair, n_ in si["pairs"].items()) + (
             f" ({si['bond_length'][0]:.2f}-{si['bond_length'][1]:.2f} A)" if si["bond_length"] else "")
-            if si["bonds"] else f" -- no bond joins a blob part to P{N}")
+            if si["bonds"] else f" -- no bond joins a blob part to {LAST}")
            + (f"; {si['between_blobs']} bond(s) join two blob parts (no sticks there)"
               if si["between_blobs"] else ""))
         for r in si["parts"]:
@@ -4374,7 +4676,7 @@ def _pipeline(a, c):
             made_ = r["with_ball"] + r["without_ball"]
             P_(f"  {labels[r['part'] - 1]:23s} {made_} of {r['bonds']} stick(s) made"
                + (f" ({r['with_ball']} with a ball)" if a.stick_ball > 0 else "")
-               + f"; {r['moved_volume']:,.1f} A^3 of the blob is now P{N}'s"
+               + f"; {r['moved_volume']:,.1f} A^3 of the blob is now {LAST}'s"
                + (f"; {r['parted']} parted groups the map had merged ({r['bodies_before']} -> "
                   f"{r['bodies_after']} pieces)" if r.get("parted") else ""))
         if si["skipped"]:
@@ -4386,8 +4688,8 @@ def _pipeline(a, c):
                + f"{si['min_wall']:.3f} A (between a stick or ball and the blob-coloured surface)"
                + (f"; {si['final_min_wall']:.3f} A measured again in the finished parts"
                   if si["final_min_wall"] is not None else ""))
-        P_(f"  -> each blob is keyed into P{N}: the sticks are part of P{N}'s STL, inside the blobs, and do "
-           f"not show in the files' outside or the previews")
+        P_(f"  -> each blob is keyed into {LAST}: the sticks are part of {LAST}'s STL{'s' if division else ''}, "
+           f"inside the blobs, and do not show in the files' outside or the previews")
     if pads:
         P_("")
         P_("PADS  (under the blob faces the slicer will support, in this orientation and size)")
@@ -4413,12 +4715,14 @@ def _pipeline(a, c):
             P_(f"  closest approach        " + ("at least " if pad_info["min_gap_is_bound"] else "")
                + f"{pad_info['min_gap'] / a.scale:.3f} A to another part or another blob")
             if pad_gap_sticks is not None or pad_gap_unmeasured:
-                P_(f"  with sticks             made on the parts as they are without sticks, so these are the "
-                   f"pads of the same set without them; " + (
-                       f"their gap to P{N} with its sticks could not be measured (no manifold could be "
+                P_(("  with sticks             made on the parts as they are without sticks, so these are the "
+                    "pads of the same set without them; " if not division else
+                    f"  made on                 the parts {pads_made_on}, so these are the pads of the same set "
+                    f"without {'either' if sticks_cut_blobs else 'the division'}; ") + (
+                       f"their gap to {LAST}{with_sticks} could not be measured (no manifold could be "
                        f"made of the meshes)" if pad_gap_sticks is None else (
                            "at least " if pad_gap_sticks >= 2 * PAD_GAP * a.scale * (1 - 1e-9) else "")
-                       + f"{pad_gap_sticks / a.scale:.3f} A to P{N} with its sticks"))
+                       + f"{pad_gap_sticks / a.scale:.3f} A to {LAST}{with_sticks}"))
             P_(f"  layers                  pads in {pad_info['layers']} of {pad_info['layers_total']} layers "
                f"(a filament change in each, if the pads get their own filament)")
         P_(f"  -> the support meets the pads, not the blobs, wherever a pad fits; where a face that needs "
@@ -4456,7 +4760,8 @@ def _pipeline(a, c):
         P_("  print's).")
     if sticks and stick_info["made"]:
         d_mm = a.stick_diameter * a.scale
-        P_(f"  sticks: inside the blobs, part of P{N} and printed in its filament: {d_mm:.2f} mm")
+        P_(f"  sticks: inside the blobs, part of {LAST} and printed in "
+           f"{'its filament' if not division else 'their filaments'}: {d_mm:.2f} mm")
         P_("  across" + (f", {a.stick_ball * a.scale:.2f} mm balls," if a.stick_ball > 0 else "")
            + " at this size (half that at 50 % in the slicer); the slicer's sliced")
         P_("  preview shows them as dots of that colour inside the blobs.")
@@ -4509,13 +4814,13 @@ def _pipeline(a, c):
                pads=dict(support_angle=a.support_angle, thickness=a.pad_thickness, gap=PAD_GAP,
                          min_area_mm2=PAD_MIN_AREA, file=str(out / pads_name) if pad_mesh is not None
                          else None, file_stats_mm=pad_stats, vertices_separated=pad_moved[0],
-                         made_on_parts_without_sticks=parts_plain is not None and parts_plain is not parts_m,
+                         made_on_parts_without_sticks=sticks_cut_blobs,
                          min_gap_to_last_with_sticks=None if pad_gap_sticks is None else pad_gap_sticks / a.scale,
                          **pads_in_angstrom(pad_info, a.scale)) if pads else None,
                sticks=dict(stick_info, surface_before=shown_before, surface_after=shown_after) if sticks else None,
                whole_pieces=len(pieces), expected_pieces=n_whole, expected_basis=basis,
                molecules=n_mol, molecules_all=mol["n_all"] if mol else None,
-               molecules_removed=mol["removed"] if mol else None, part_clusters=clusters,
+               molecules_removed=mol["removed"] if mol else None, part_clusters=expected,
                closest_molecule_approach=closest,
                part_volumes=pvol,
                part_pieces=part_pieces, part_interface_area=iface, part_info=pinfo,
@@ -4535,6 +4840,8 @@ def _pipeline(a, c):
                n_atoms_parts=man["n_atoms_parts"])
     if palette != "default":
         rep["palette"] = palette
+    if division:                                # (a run without it leaves the report as it was)
+        rep["rest_by_chain"] = div_info
     (stage / f"{tag}_report.json").write_text(json.dumps(rep, indent=1, default=float))
 
     # ---- publish: retire the previous set, then move the new one in
@@ -5056,8 +5363,9 @@ HELP = {
         "part shapes (each part a closed solid, not broken into extra "
         "pieces).\n\n"
         "A number typed here is used as it is, with no K scan, even with K "
-        "candidates or Force a K scan. It must be above 0. K is not used when "
-        "Blob parts is ticked.\n\n"
+        "candidates or Force a K scan. It must be above 0. With Blob parts ticked, "
+        "K is used only by Divide the rest by chain. Blank then means K0, or the "
+        "nearest value that gives clean shapes.\n\n"
         f"On the model used to choose K = {DOC_K:g}, K below about 12, or 20 and "
         "above, gave flawed part shapes. Other models can differ. The switchback666 "
         "duplex gives clean shapes for every K from 8 to 24.\n\n"
@@ -5286,11 +5594,12 @@ HELP = {
         "0.2 Å, no sticks. Chain A's phosphate blobs take up 1,474 Å³, and 1,274 Å³ "
         "the default way.\n\n"
         "List last the part that should fill in around the blobs, usually rest (every "
-        "atom not in another part). K penalty slope, K candidates and Force a K scan "
-        "are not used.\n\n"
-        "Ticking Blob parts makes Blob skin and Pads available, and ticks Pads. When "
-        "Parts by is atom selections, Sticks also becomes available and is ticked. "
-        "Unticking Blob parts unticks Pads and Sticks and greys them out.\n\n"
+        "atom not in another part). It is one colour, unless you tick Divide the rest by "
+        "chain. K candidates and Force a K scan are not used, and K penalty slope only "
+        "by Divide the rest by chain.\n\n"
+        "Ticking Blob parts makes Blob skin, Divide the rest by chain and Pads available, "
+        "and ticks Pads. When Parts by is atom selections, Sticks also becomes available "
+        "and is ticked. Unticking Blob parts unticks these boxes and greys them out.\n\n"
         "If blobs of one part merge, the report shows a FAIL for that part's piece "
         "count. Tick Allow parts with several shells to accept it.\n\n"
         "Command line: --blobs (--pads and --sticks stay off unless given).",
@@ -5300,6 +5609,36 @@ HELP = {
         "  `rest`\n"
         "phosA, phosC = the blobs of each chain's phosphate groups\n"
         "rest = the whole model minus the blobs",
+    ),
+    "rest_by_chain": (
+        "Divide the rest by chain",
+        "Gives each chain its own part of the rest. The rest is the last part, the one "
+        "around the blobs. It is one colour, even when it holds atoms of several chains, "
+        "such as the sugars and bases of both strands of a duplex.\n\n"
+        "Ticked, the last part is divided between its chains, with one STL file and one "
+        "filament for each. The new parts are named after the last part and the chain: "
+        "rest becomes restA and restB. The boundary runs where a split by chains would "
+        "put it, where the two chains give equal molmap density. In a duplex, that is "
+        "between the two bases of each pair. The parts still fit together without a "
+        "gap.\n\n"
+        "Nothing else changes. The blobs, the pads and the model's outside are the same "
+        "as without this box. With Sticks, each stick goes to its own chain's part. If "
+        "the last part holds one chain only, it stays whole and the log says so.\n\n"
+        "For one colour per strand, give a strand's blobs and its part of the rest the "
+        "same filament in the slicer. With more colours, a print takes longer and uses "
+        "more filament for purging.\n\n"
+        "The box is greyed out, and not used, unless Blob parts is ticked. Off by "
+        "default. K penalty slope sets how closely the boundary follows the halfway "
+        "surface. Blank is usually fine.\n\n"
+        "Command line: --rest-by-chain, with --blobs.",
+        "231 bp DNA knot, chains A and B, Resolution 3.7 Å,\n"
+        "parts by atom selections, Blob parts ticked:\n"
+        "  `phosA = /A@P,OP1,OP2,OP3,O5',O3'`\n"
+        "  `phosB = /B@P,OP1,OP2,OP3,O5',O3'`\n"
+        "  `rest`\n"
+        "unticked   3 parts: phosA, phosB, rest (84,968 Å³)\n"
+        "ticked     4 parts: phosA, phosB,\n"
+        "           restA (41,726 Å³) and restB (43,242 Å³)",
     ),
     "blob_skin": (
         "Blob skin (Å)",
@@ -5418,7 +5757,8 @@ HELP = {
         "necks between unbonded groups). So is a stick whose bond leaves the "
         "blob into air, another blob, or a closed pocket inside the blob. The "
         "report's STICKS section says why any were left out.\n\n"
-        "The sticks are in the last part's STL and print in its filament. They "
+        "The sticks are in the last part's STL and print in its filament (with "
+        "Divide the rest by chain, in their own chain's). They "
         "change nothing on the model's outside, in the previews or in the "
         "pads. The slicer's sliced preview shows them as dots inside the "
         "blobs. In print they thin the blob around them (see Stick "
@@ -5755,6 +6095,7 @@ GUI_OPTIONS = [
     ("k_scan", "Force a K scan", False),
     ("allow_multi_shell", "Allow parts with several shells", False),
     ("blobs", "Blob parts (each but the last is its own molmap)", False),
+    ("rest_by_chain", "Divide the rest by chain", False),
     ("pads", "Pads under blobs that touch the support", False),
     ("sticks", "Sticks from the rest into the blobs", False),
     ("stick_cut_necks", "Sticks may cut necks between unbonded groups", True),
@@ -5768,9 +6109,10 @@ GUI_OFF_FLAGS = {"lay_flat": "--no-lay-flat", "no_hydrogens": "--keep-hydrogens"
                  "stick_cut_necks": "--no-stick-cut-necks"}
 # A checkbox usable only when this other box is ticked (Sticks also needs the
 # parts given as atom selections)
-GUI_BOX_NEEDS = {"pads": "blobs", "sticks": "blobs", "stick_cut_necks": "sticks"}
+GUI_BOX_NEEDS = {"rest_by_chain": "blobs", "pads": "blobs", "sticks": "blobs", "stick_cut_necks": "sticks"}
 # Boxes ticked whenever they become usable: once there are blob parts, pads and
-# sticks are on unless unticked
+# sticks are on unless unticked (dividing the rest by chain is not: it costs a
+# filament for each chain)
 GUI_ON_WHEN_USABLE = ("pads", "sticks", "stick_cut_necks")
 
 
@@ -6211,6 +6553,7 @@ def run_gui(initial_file=None, prefill=None, selftest=None):
             self.update_usable()
             for key in set(GUI_BOX_NEEDS) | set(GUI_BOX_NEEDS.values()) | {"parts_by"}:
                 self.v[key].trace_add("write", lambda *_: self.update_usable())
+            self.v["rest_by_chain"].trace_add("write", lambda *_: self.update_swatches())
             if self.v["structure"].get():
                 self.detect(fill_parts=not self.v["parts"].get())
             self.update_names()
@@ -6389,6 +6732,14 @@ def run_gui(initial_file=None, prefill=None, selftest=None):
             else:
                 text = re.sub(r"\s*([,+])\s*", r"\1", self.v["parts"].get().replace("|", " "))
                 tokens = text.split() or [c for c in self.chains if c.strip()]
+            if self.v["blobs"].get() and self.v["rest_by_chain"].get() and len(tokens) > 1:
+                # one swatch for each chain of the last part.  A selection's chains are known only
+                # once it runs: every chain of the structure is shown, which is right for rest
+                if self.v["parts_by"].get() == "selections":
+                    chains = [c.strip() for c in self.chains if c.strip()]
+                    tokens = tokens[:-1] + (chain_part_labels(tokens[-1], chains) if len(chains) > 1 else tokens[-1:])
+                else:
+                    tokens = tokens[:-1] + re.split(r"[,+]", tokens[-1])
             if not tokens:
                 ttk.Label(self.swatch_box, text="each part's colour in the previews "
                                                 "(the STLs carry none)",
@@ -6447,6 +6798,9 @@ def run_gui(initial_file=None, prefill=None, selftest=None):
                     args.append(f"{flag}={g[key]}")
             if g["pads"] and not g["blobs"]:
                 raise ValueError("Pads go under blob parts: tick Blob parts too")
+            if g["rest_by_chain"] and not g["blobs"]:
+                raise ValueError("Divide the rest by chain divides the part around the blobs: tick Blob "
+                                 "parts too")
             if g["sticks"] and not g["blobs"]:
                 raise ValueError("Sticks go into blob parts: tick Blob parts too")
             if g["sticks"] and g["parts_by"] != "selections":
@@ -6723,6 +7077,10 @@ def run_gui(initial_file=None, prefill=None, selftest=None):
             if selftest == "help":
                 help_popups()
                 return
+            if selftest == "by_chain":          # as a click on Divide the rest by chain
+                app.v["rest_by_chain"].set(not app.v["rest_by_chain"].get())
+                print("[selftest] after Divide the rest by chain: swatches %s"
+                      % (" | ".join(f"{t} {c}" for t, c in app.swatches) or "none"), flush=True)
             if selftest == "blobs":             # as a click on Blob parts
                 app.v["blobs"].set(not app.v["blobs"].get())
                 print("[selftest] after Blob parts: ticked %s; greyed out %s"
@@ -6834,13 +7192,20 @@ def build_parser():
                         "contour level (its atoms' density alone), clipped to the whole, and the "
                         "last part is the whole minus them -- for parts that are separate blobs, "
                         "such as phosphate groups.  No K is used (--k, --k-scan and --k-list are "
-                        "ignored)")
+                        "ignored, but for --k with --rest-by-chain)")
     g.add_argument("--blob-skin", type=float, default=None,
                    help="with --blobs: where the last part would cover a blob with a skin estimated "
                         "thinner than this (A) and the blob's own density exceeds that of all the other atoms together, "
                         "the blob takes the skin, so it reaches the surface instead of lying a hair beneath it; 0 "
                         "keeps each blob exactly its own molmap surface (0 to 1; default "
                         f"{DEFAULT_BLOB_SKIN:g})")
+    g.add_argument("--rest-by-chain", action="store_true",
+                   help="with --blobs: divide the last part between its chains, one part for each "
+                        "(rest -> restA, restB), along the boundary a split by chains would give, so each "
+                        "strand of a duplex keeps its own colour between its blobs; the blobs, the pads and "
+                        "the whole stay as they are, and each of the --sticks goes to its own chain's part. "
+                        "--k sets the boundary's K (default 16*(res/4)*(0.5/grid), or the nearest value that "
+                        "gives clean shapes)")
     g.add_argument("--pads", action="store_true",
                    help="with --blobs: write <tag>_pads.stl, one part holding a pad under each "
                         "blob face the slicer will support (its surface, over 1 A, sloping less than "
@@ -6922,7 +7287,8 @@ def build_parser():
     g.add_argument("--chimerax", default=None, help="path to the ChimeraX executable (or its .app)")
     g.add_argument("--chimera", default=None,
                    help="path to UCSF Chimera (or its .app), for --selection-syntax chimera")
-    ap.add_argument("--gui-selftest", choices=("build", "fill", "run", "help", "blobs"), help=argparse.SUPPRESS)
+    ap.add_argument("--gui-selftest", choices=("build", "fill", "run", "help", "blobs", "by_chain"),
+                    help=argparse.SUPPRESS)
     ap.add_argument("--version", action="version", version=__version__)
     return ap
 
@@ -6985,7 +7351,7 @@ def main(argv=None):
                                           "selection_syntax", "overlap", "chimera", "blobs",
                                           "blob_skin", "pads", "support_angle", "pad_thickness",
                                           "sticks", "stick_diameter", "stick_ball", "stick_wall",
-                                          "stick_cut_necks")}
+                                          "stick_cut_necks", "rest_by_chain")}
         if a.part:
             pre["part"] = "\n".join(a.part)
             pre["parts_by"] = "selections"
@@ -6998,6 +7364,8 @@ def main(argv=None):
         ap.error("a structure file is required (or run with no arguments for the GUI)")
     if a.pads and not a.blobs:
         ap.error("--pads goes with --blobs: the pads go under blob parts")
+    if a.rest_by_chain and not a.blobs:
+        ap.error("--rest-by-chain goes with --blobs: it divides the part around the blobs")
     if a.sticks and not a.blobs:
         ap.error("--sticks goes with --blobs: the sticks go into blob parts")
     if a.sticks and not a.part:

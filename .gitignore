@@ -23,6 +23,7 @@ tests/*
 !tests/test_corner_curve_it.py
 !tests/test_helix_direction.py
 !tests/test_multicolor_split_many_blobs.py
+!tests/test_multicolor_split_rest_by_chain.py
 
 *_curved.pdb
 *_rescaled.xyz
